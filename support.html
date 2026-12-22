@@ -1,0 +1,16 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>使用帮助 · 阅染 readye</title><link rel="icon" href="assets/icon.png"><link rel="stylesheet" href="assets/site.css"></head>
+<body><header><a class="brand" href="./"><img src="assets/icon.png" alt="">readye</a><nav><a href="index.html">首页</a><a href="demo/">试用页面</a><a href="support.html" aria-current="page">使用帮助</a><a href="privacy.html">隐私政策</a></nav></header><main class="doc"><span class="eyebrow">READYE　 /　 SUPPORT</span><h1>使用帮助</h1>
+<h2>Safari 与 iPad</h2>
+<ol><li>从 App Store 安装 <a href="https://apps.apple.com/app/id1463298887">Userscripts</a>。打开应用，指定一个专用文件夹。多台 Apple 设备可在各自的应用中选择同一个 iCloud 云盘文件夹。</li>
+<li><a download="readye.user.js" href="downloads/readye.user.js">下载 readye.user.js</a> 并放进该文件夹。若 Safari 直接显示代码，请长按链接选择下载，在「文件」中确认文件名以 .user.js 结尾。更新时覆盖同名文件，避免同时启用两份。</li>
+<li>在 Safari 扩展设置中启用 Userscripts。按需允许 example.com、想要标记的站点及所用 WebDAV 主机。脚本仅在 HTTPS 页面运行。</li>
+<li>用新标签打开 <a href="https://example.com/#readye">脚本设置</a>，确认显示阅染设置后再配置。只有 Example Domain 时，检查文件夹、脚本状态和权限，然后刷新。脚本在页面打开或回到前台时检查同步，关闭浏览器后不运行。脚本管理器和 Safari 版本可能影响 WebDAV 支持。</li></ol>
+<h2>试试已读标记</h2>
+<p>在设置添加站点 <code>https://n063h.github.io</code>，目标路径填写 <code>/readye-releases/demo/*</code>，行为选「允许」，样式选「打勾」。打开<a href="demo/">野外手记演示页</a>，点击任意一篇文章，再点「返回阅读列表」。标题旁应当出现对勾。演示页本身不会绘制已读标记。</p>
+<p>Chrome 扩展暂未上架。已安装扩展的桌面用户可用工具栏打开设置，右键链接切换状态。桌面脚本版用 Option + Shift 点击。不要在同一浏览器同时启用扩展和脚本。</p>
+<h2>配置跨设备同步</h2>
+<p>各端选择同一 WebDAV 父目录，填写网盘账号、专用应用密码和单独保管的同步口令。先「验证并连接」，再「立即同步」。新库位于父目录下的 <code>readye/</code>。规则和样式需手动上传、预览并合入。iCloud 脚本文件同步与 WebDAV 访问记录同步相互独立。</p>
+<details><summary>为什么有些链接没标记？</summary><p>检查当前页面和目标链接的权限、协议、域名、路径和选择器。只在开启后访问的链接会被记录。切换规则不会追溯浏览器历史。脚本和扩展不一定能识别每种自定义网页控件。</p></details>
+<details><summary>应用密码或同步口令错误怎么办？</summary><p>401 时先检查网盘账号和应用密码。解密失败请确认目录和首次创建的口令。仅在确认忘记口令时，在各端断开同步，先备份再移走专用目录，然后从本机记录最完整的设备建立新库。云端独有内容可能无法恢复。</p></details>
+<details><summary>从旧版本升级</summary><p>0.5.0 的历史格式已更改，不导入旧本地或云端历史。所有客户端升级后，请用原口令重新验证连接。不要删除原目录。</p></details>
+<h2>联系 walker</h2><p><a href="mailto:walker.xing@icloud.com">walker.xing@icloud.com</a></p><p>请提供浏览器、系统和 readye 版本，以及重现步骤。请先遮盖个人信息，不要提供应用密码、同步口令或私密链接。</p></main><footer><span>阅染 readye　·　walker</span><a href="mailto:walker.xing@icloud.com">walker.xing@icloud.com</a></footer></body></html>

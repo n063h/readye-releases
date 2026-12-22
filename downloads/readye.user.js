@@ -1,0 +1,1204 @@
+// ==UserScript==
+// @name         readye · 阅染
+// @namespace    https://github.com/n063h/readye
+// @version      0.5.0
+// @description  已读链接标记与加密同步。打开 https://example.com/#readye 设置。
+// @match        https://*/*
+// @noframes
+// @run-at       document-end
+// @inject-into  content
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @grant        GM.deleteValue
+// @grant        GM.listValues
+// @grant        GM.xmlHttpRequest
+// @grant        GM.openInTab
+// @grant        GM_registerMenuCommand
+// @connect      dav.jianguoyun.com
+// @connect      *
+// ==/UserScript==
+(() => {
+  // userscript/platform.js
+  var prefix = "readye:";
+  var get = (k) => GM.getValue(prefix + k, null);
+  var set = (k, v) => GM.setValue(prefix + k, v);
+  var del = (k) => GM.deleteValue(prefix + k);
+  var bucket = (k) => /^r:[0-9a-f]{32}$/.test(k) ? "links:" + k.slice(2, 4) : k;
+  function groups(keys) {
+    const map = /* @__PURE__ */ new Map();
+    for (const k of keys) {
+      const b = bucket(k);
+      if (!map.has(b)) map.set(b, []);
+      map.get(b).push(k);
+    }
+    return map;
+  }
+  async function each(items, fn) {
+    for (let i = 0; i < items.length; i += 12) await Promise.all(items.slice(i, i + 12).map(fn));
+  }
+  var storage = {
+    async get(keys) {
+      const output = {}, defaults2 = typeof keys === "object" && !Array.isArray(keys) ? keys : {};
+      const list = typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
+      await each([...groups(list)], async ([id, ks]) => {
+        const entry = await get(id);
+        for (const k of ks) {
+          const v = id === k ? entry : entry?.[k];
+          if (v != null) output[k] = v;
+          else if (k in defaults2) output[k] = defaults2[k];
+        }
+      });
+      return output;
+    },
+    async set(patch) {
+      await each([...groups(Object.keys(patch))], async ([id, ks]) => {
+        if (!id.startsWith("links:")) return set(id, patch[id]);
+        const rows = await get(id) || {};
+        for (const k of ks) rows[k] = patch[k];
+        await set(id, rows);
+      });
+    },
+    async remove(keys) {
+      await each(typeof keys === "string" ? [keys] : keys, del);
+    },
+    async getKeys() {
+      const keys = (await GM.listValues()).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length));
+      const result2 = keys.filter((k) => !k.startsWith("links:"));
+      if (!(await get("cursor"))?.scope) await each(keys.filter((k) => k.startsWith("links:")), async (k) => result2.push(...Object.keys(await get(k) || {})));
+      return result2;
+    }
+  };
+  async function scriptKey(create2) {
+    let raw = await get("wrappingKey");
+    if (!raw && create2) {
+      raw = Array.from(crypto.getRandomValues(new Uint8Array(32)));
+      await set("wrappingKey", raw);
+    }
+    if (!raw) throw Error("\u811A\u672C\u672C\u673A\u5BC6\u94A5\u7F3A\u5931\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5");
+    return new Uint8Array(raw);
+  }
+  function transport(url, options) {
+    return new Promise((resolve, reject) => {
+      const fail = () => reject(Error(options.method + " \u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5 Safari \u7684\u7F51\u7AD9\u8BBF\u95EE\u6743\u9650\u548C WebDAV \u5730\u5740"));
+      const request = GM.xmlHttpRequest({
+        url,
+        method: options.method,
+        headers: options.headers,
+        timeout: 18e3,
+        ...options.body ? { data: options.body.slice().buffer } : {},
+        responseType: "arraybuffer",
+        anonymous: true,
+        onerror: fail,
+        ontimeout: fail,
+        onabort: fail,
+        onload: (r) => {
+          try {
+            if (!r.status) throw Error("\u65E0\u6CD5\u83B7\u53D6 WebDAV \u72B6\u6001");
+            const final = r.finalUrl || r.responseURL;
+            if (final && new URL(final).origin !== new URL(url).origin) throw Error("\u8BF7\u4F7F\u7528 WebDAV \u6700\u7EC8\u5730\u5740");
+            const headers = new Headers();
+            for (const line of (r.responseHeaders || "").split(/\r?\n/)) {
+              const pos = line.indexOf(":");
+              if (pos > 0 && /^(etag|lock-token)$/i.test(line.slice(0, pos))) headers.set(line.slice(0, pos), line.slice(pos + 1).trim());
+            }
+            resolve({ status: r.status, ok: r.status >= 200 && r.status < 300, headers, arrayBuffer: async () => r.response });
+          } catch (e) {
+            reject(e);
+          }
+        }
+      });
+      request?.catch?.(fail);
+    });
+  }
+  var records = {
+    async change(h, fn) {
+      const k = "r:" + h, x = fn((await storage.get(k))[k]);
+      if (!x) return false;
+      await storage.set({ [k]: x, ["q:" + h]: x });
+      return true;
+    },
+    async read(hashes) {
+      const rows = await storage.get(hashes.filter(Boolean).map((h) => "r:" + h));
+      return hashes.map((h) => !!rows["r:" + h]?.v);
+    },
+    async snapshot(cursor) {
+      if (cursor?.scope !== "gm128") cursor = null;
+      const keys = await storage.getKeys(), dirty = keys.filter((k) => /^q:[0-9a-f]{32}$/.test(k));
+      const ids = cursor ? dirty : keys.filter((k) => /^r:[0-9a-f]{32}$/.test(k));
+      const local = [];
+      for (let i = 0; i < ids.length; i += 2e3) local.push(...Object.values(await storage.get(ids.slice(i, i + 2e3))));
+      return { scope: "gm128", cursor, local, dirty };
+    },
+    async apply(remote, dirty, newer2) {
+      const rows = [...remote.values()];
+      let received = 0;
+      for (let i = 0; i < rows.length; i += 2e3) {
+        const batch = rows.slice(i, i + 2e3), patch = {};
+        const old = await storage.get(batch.map((x) => "r:" + x.h));
+        for (const x of batch) if (newer2(x, old["r:" + x.h])) {
+          patch["r:" + x.h] = x;
+          received++;
+        }
+        if (Object.keys(patch).length) await storage.set(patch);
+      }
+      if (dirty.length) await storage.remove(dirty);
+      return received;
+    }
+  };
+
+  // policy.js
+  var all = ["https://*/*", "http://*/*"];
+  var labels = { allow: "\u5141\u8BB8", record: "\u4EC5\u8BB0\u5F55", deny: "\u6392\u9664" };
+  var defaults = (origin) => ({ origin, path: "/*", action: "allow", selector: "", mode: "color", color: "#7852ce", opacity: 55 });
+  var key = (r) => r.origin + r.path;
+  function parseOrigin(input) {
+    const u = new URL(input.includes("://") ? input : "https://" + input);
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password || !/^(\*\.)?[^*]+$/.test(u.hostname)) throw Error("\u8BF7\u586B\u5199\u57DF\u540D\u6216 *.example.com");
+    return u.origin;
+  }
+  var pattern = (origin) => {
+    const u = new URL(origin);
+    return u.protocol + "//" + u.hostname + "/*";
+  };
+  function permissions({ fallback, rules }) {
+    const hosts = rules.filter((r) => r.action !== "deny").map((r) => pattern(r.origin));
+    return [...new Set(fallback === "allow" ? [...all, ...hosts] : hosts)];
+  }
+  function policy({ fallback = "deny", rules = [] }) {
+    if (!["deny", "allow"].includes(fallback) || !Array.isArray(rules)) throw Error("\u65E0\u6548\u7684\u9ED8\u8BA4\u7B56\u7565");
+    return { fallback, rules: rules.map((r) => {
+      const { origin, path, mode, selector, opacity, color, action = "allow" } = r;
+      if (parseOrigin(origin) !== origin || typeof path !== "string" || !path.startsWith("/") || path.length > 2048 || !["allow", "record", "deny"].includes(action) || !["color", "fade", "tick", "line", "fill"].includes(mode) || typeof selector !== "string" || !Number.isInteger(opacity) || opacity < 15 || opacity > 90 || !/^#[a-f0-9]{6}$/i.test(color)) throw Error("\u89C4\u5219\u683C\u5F0F\u5F02\u5E38");
+      return { origin, path, mode, selector, opacity, color, action };
+    }) };
+  }
+  function glob(mask, s) {
+    if (!mask.includes("*")) return mask === s;
+    const parts = mask.split("*"), start2 = parts.shift(), end = parts.pop();
+    if (!s.startsWith(start2) || !s.endsWith(end)) return false;
+    let at = start2.length;
+    for (const part of parts) {
+      const i = s.indexOf(part, at);
+      if (i < 0) return false;
+      at = i + part.length;
+    }
+    return at <= s.length - end.length;
+  }
+  function score(r) {
+    const exact = !r.origin.includes("*");
+    const kind = r.path === "/*" ? exact ? 2 : 1 : exact && !r.path.includes("*") ? 4 : 3;
+    return [kind, +exact, r.origin.length, r.path.replaceAll("*", "").length, { allow: 0, record: 1, deny: 2 }[r.action]];
+  }
+  function compile({ fallback, rules }) {
+    const sorted = rules.map((r) => ({ r, rank: score(r), host: new URL(r.origin) })).sort((a, b) => {
+      for (let i = 0; i < a.rank.length; i++) if (a.rank[i] !== b.rank[i]) return b.rank[i] - a.rank[i];
+      return key(a.r).localeCompare(key(b.r));
+    });
+    return (raw) => {
+      const u = new URL(raw);
+      if (!/^https?:$/.test(u.protocol) || u.username || u.password) return { action: "deny" };
+      let listing;
+      for (const { r, host } of sorted) {
+        const suffix = host.hostname.slice(2);
+        if (host.hostname.startsWith("*.") ? host.protocol !== u.protocol || host.port !== u.port || !(u.hostname === suffix || u.hostname.endsWith("." + suffix)) : host.origin !== u.origin) continue;
+        if (glob(r.path, u.pathname + (r.path.includes("?") ? u.search : "") + (r.path.includes("#") ? u.hash : ""))) return r;
+        if (r.action === "allow") listing ??= r;
+      }
+      if (fallback === "deny" && listing) return { ...listing, action: "list", implicit: true };
+      return { ...defaults(u.origin), action: fallback, implicit: true };
+    };
+  }
+
+  // core.js
+  var db = storage;
+  var prefs = async () => policy(await db.get({ rules: [], fallback: "deny" }));
+  function normalize(raw, resolve) {
+    try {
+      const u = new URL(raw);
+      if (!["allow", "record"].includes(resolve(raw).action)) return;
+      if (!/^#(?:\/|!)/.test(u.hash)) u.hash = "";
+      for (const key2 of [...u.searchParams.keys()]) if (/^(utm_.*|fbclid|gclid|msclkid)$/i.test(key2)) u.searchParams.delete(key2);
+      return u.href;
+    } catch {
+    }
+  }
+  async function hash(s) {
+    const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+    return Array.from(bytes.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // history.js
+  async function mark(raw, toggle = false) {
+    const url = normalize(raw, compile(await prefs()));
+    if (!url) return;
+    const h = await hash(url);
+    return records.change(h, (old) => {
+      if (!toggle && old?.v) return;
+      return { h, t: Math.max(Date.now(), (old?.t || 0) + 1), v: !old?.v };
+    });
+  }
+  async function check(urls, resolve) {
+    const pending = /* @__PURE__ */ new Map();
+    const hashes = await Promise.all(urls.slice(0, 300).map(async (raw) => {
+      const url = normalize(raw, resolve);
+      if (!url) return null;
+      if (!pending.has(url)) pending.set(url, hash(url));
+      return pending.get(url);
+    }));
+    return records.read(hashes);
+  }
+
+  // codec.js
+  function stamp(x) {
+    if (!Number.isSafeInteger(x.t) || x.t < 0 || x.t >= 2 ** 47 || typeof x.v !== "boolean") throw Error("\u8BB0\u5F55\u65F6\u95F4\u6216\u72B6\u6001\u65E0\u6548");
+    return 2 * x.t + Number(!x.v);
+  }
+  var expand = (h, s) => ({ h, t: Math.floor(s / 2), v: s % 2 === 0 });
+  var table = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+  function hex(bytes) {
+    let out = "";
+    for (const b of new Uint8Array(bytes)) out += table[b];
+    return out;
+  }
+  function binary(h) {
+    if (!/^[0-9a-f]{32}$/.test(h)) throw Error("\u7F51\u5740\u6807\u8BC6\u65E0\u6548");
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+    return out.buffer;
+  }
+  async function gzip(bytes, decode) {
+    const stream = new Blob([bytes]).stream().pipeThrough(decode ? new DecompressionStream("gzip") : new CompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  async function encodeRows(obj) {
+    const chunk = Array.isArray(obj), rows = chunk ? obj : obj.rows, n = rows.length;
+    const meta = chunk ? new Uint8Array() : new TextEncoder().encode(JSON.stringify({ day: obj.day, blocks: obj.blocks }));
+    const times = new Uint8Array(n * 6);
+    for (let i = 0; i < n; i++) {
+      let s = stamp(rows[i]);
+      for (let j = 0; j < 6; j++) {
+        times[i + n * j] = s % 256;
+        s = Math.floor(s / 256);
+      }
+    }
+    const packed = n >= 64 ? await gzip(times, false) : times;
+    const compressed = packed.length < times.length;
+    const column = compressed ? packed : times;
+    const out = new Uint8Array(12 + meta.length + n * 16 + column.length);
+    out.set([82, 68, 1, Number(compressed)]);
+    const view = new DataView(out.buffer);
+    view.setUint32(4, n);
+    view.setUint32(8, meta.length);
+    out.set(meta, 12);
+    for (let i = 0; i < n; i++) out.set(new Uint8Array(binary(rows[i].h)), 12 + meta.length + i * 16);
+    out.set(column, 12 + meta.length + n * 16);
+    return out;
+  }
+  async function decodeRows(bytes, chunk) {
+    const invalid = () => {
+      throw Error("\u65E0\u6CD5\u8BC6\u522B\u7684\u5386\u53F2\u6587\u4EF6");
+    };
+    if (bytes.length < 12 || bytes[0] !== 82 || bytes[1] !== 68 || bytes[2] !== 1 || bytes[3] > 1) invalid();
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const n = view.getUint32(4), offset = 12 + view.getUint32(8), end = offset + n * 16;
+    if (end > bytes.length || chunk !== (offset === 12)) invalid();
+    const times = bytes[3] ? await gzip(bytes.subarray(end), true) : bytes.subarray(end);
+    if (times.length !== n * 6) invalid();
+    const rows = [];
+    for (let i = 0; i < n; i++) {
+      let s = 0;
+      for (let j = 5; j >= 0; j--) s = 256 * s + times[i + n * j];
+      rows.push(expand(hex(bytes.subarray(offset + 16 * i, offset + 16 * i + 16)), s));
+    }
+    if (chunk) return rows;
+    const { day, blocks } = JSON.parse(new TextDecoder().decode(bytes.subarray(12, offset)));
+    if (!Array.isArray(blocks) || !/^\d{4}-\d\d-\d\d$/.test(day)) invalid();
+    return { day, blocks, rows };
+  }
+
+  // vault.js
+  var enc = new TextEncoder();
+  var dec = new TextDecoder();
+  var random = (n) => crypto.getRandomValues(new Uint8Array(n));
+  var aes = { name: "AES-GCM", length: 256 };
+  var uses = ["encrypt", "decrypt"];
+  var importKey = (bytes) => crypto.subtle.importKey("raw", bytes, aes, false, uses);
+  var dataKey = (raw) => importKey(new Uint8Array(raw));
+  async function protect(key2, label, bytes) {
+    const iv = random(12);
+    const result2 = await crypto.subtle.encrypt({ name: aes.name, iv, additionalData: enc.encode("ReadDye/2/" + label) }, key2, bytes);
+    const blob = new Uint8Array(12 + result2.byteLength);
+    blob.set(iv);
+    blob.set(new Uint8Array(result2), 12);
+    return blob;
+  }
+  async function decrypt(key2, label, blob) {
+    try {
+      return new Uint8Array(await crypto.subtle.decrypt({ name: aes.name, iv: blob.slice(0, 12), additionalData: enc.encode("ReadDye/2/" + label) }, key2, blob.slice(12)));
+    } catch {
+      throw Error("\u89E3\u5BC6\u5931\u8D25\uFF0C\u8BF7\u6838\u5BF9\u540C\u6B65\u53E3\u4EE4\u548C\u76EE\u5F55\uFF0C\u6216\u68C0\u67E5\u6587\u4EF6\u662F\u5426\u635F\u574F");
+    }
+  }
+  async function derive(pass, salt) {
+    const k = await crypto.subtle.importKey("raw", enc.encode(pass.normalize("NFC")), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey({ name: "PBKDF2", salt, hash: "SHA-256", iterations: 6e5 }, k, aes, false, uses);
+  }
+  async function initialize(pass) {
+    const salt = random(16), raw = random(32);
+    const wrapped = await protect(await derive(pass, salt), "vault", raw);
+    return { raw: [...raw], header: new Uint8Array([...salt, ...wrapped]) };
+  }
+  async function unlock(pass, header) {
+    if (header.length !== 76) throw Error("\u4E0D\u652F\u6301\u7684\u5BC6\u94A5\u6587\u4EF6");
+    return [...await decrypt(await derive(pass, header.slice(0, 16)), "vault", header.slice(16))];
+  }
+  async function pack(key2, name, obj) {
+    if (name === "visits.enc" || name.startsWith("chunk-")) return protect(key2, name, await encodeRows(obj));
+    const stream = new Blob([JSON.stringify(obj)]).stream().pipeThrough(new CompressionStream("gzip"));
+    return protect(key2, name, await new Response(stream).arrayBuffer());
+  }
+  async function unpack(key2, name, bytes) {
+    const zip = await decrypt(key2, name, bytes);
+    if (name === "visits.enc" || name.startsWith("chunk-")) return decodeRows(zip, name.startsWith("chunk-"));
+    const stream = new Blob([zip]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return JSON.parse(await new Response(stream).text());
+  }
+  function result(req) {
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function localKey(create2) {
+    if (scriptKey) return importKey(await scriptKey(create2));
+    const req = indexedDB.open("ReadDye-local", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("keys");
+    const db2 = await result(req);
+    try {
+      const key2 = await result(db2.transaction("keys").objectStore("keys").get("local"));
+      if (key2) return key2;
+      if (!create2) throw Error("\u672C\u673A\u5BC6\u94A5\u4E22\u5931\uFF0C\u8BF7\u91CD\u65B0\u914D\u7F6E\u8FDE\u63A5");
+      const fresh = await crypto.subtle.generateKey(aes, false, uses);
+      await result(db2.transaction("keys", "readwrite").objectStore("keys").add(fresh, "local"));
+      return fresh;
+    } finally {
+      db2.close();
+    }
+  }
+  async function sealLocal(obj) {
+    return [...await protect(await localKey(true), "local", enc.encode(JSON.stringify(obj)))];
+  }
+  async function unsealLocal(blob) {
+    return JSON.parse(dec.decode(await decrypt(await localKey(false), "local", new Uint8Array(blob))));
+  }
+
+  // sync.js
+  var newID = () => crypto.randomUUID().replaceAll("-", "");
+  var DAILY = "visits.enc";
+  var VAULT = "vault.bin";
+  var LIMIT = 5 * 1024 * 1024;
+  var CURRENT = "readye";
+  var LEGACY = "ReadDye-v2";
+  function davBase(raw, folder = CURRENT) {
+    const u = new URL(raw);
+    if (u.search || u.hash || u.username || u.password || !(u.protocol === "https:" || u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))) throw Error("\u8BF7\u4F7F\u7528 HTTPS \u76EE\u5F55\u5730\u5740\uFF0C\u672C\u673A\u6D4B\u8BD5\u53EF\u7528 HTTP");
+    return u.href.replace(/\/+$/, "") + "/" + folder + "/";
+  }
+  function readTag(url, raw) {
+    const value = raw?.trim();
+    if (!value || /^W\//i.test(value)) return null;
+    if (/^"[^"\r\n]+"$/.test(value)) return value;
+    const u = new URL(url);
+    if (u.origin === "https://dav.jianguoyun.com" && /^[a-zA-Z0-9+/_=-]{1,200}$/.test(value)) return value;
+    return null;
+  }
+  async function dav(c, method, file = "", body, conditions = {}) {
+    const headers = { ...conditions };
+    if (c.user) headers.Authorization = "Basic " + btoa(String.fromCharCode(...new TextEncoder().encode(c.user + ":" + c.password)));
+    if (body) headers["Content-Type"] = method === "LOCK" ? "application/xml" : "application/octet-stream";
+    const r = await transport(davBase(c.url, c.folder) + file, {
+      method,
+      headers,
+      body,
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      signal: AbortSignal.timeout(18e3)
+    });
+    if (r.status === 412 || r.status === 304 || method === "GET" && r.status === 404 || method === "MKCOL" && r.status === 405) return { code: r.status };
+    if (r.status === 403 && method === "GET" && conditions["If-None-Match"] && new URL(c.url).origin === "https://dav.jianguoyun.com") {
+      return dav(c, method, file);
+    }
+    if (method === "MOVE" && r.status === 409 || method === "LOCK" && r.status === 423) return { code: r.status };
+    if (r.status === 401) throw Error("WebDAV \u8BA4\u8BC1\u5931\u8D25\uFF08401\uFF09\uFF0C\u8BF7\u68C0\u67E5\u8D26\u53F7\u548C\u5E94\u7528\u5BC6\u7801\u3002\u65E0\u9700\u5220\u9664\u5B58\u50A8\u3002");
+    if (r.status === 403) throw Error("WebDAV \u62D2\u7EDD\u8BBF\u95EE\uFF08403\uFF09\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u3001\u8BFB\u5199\u6388\u6743\u548C\u670D\u52A1\u9650\u5236\u3002\u65E0\u9700\u5220\u9664\u5B58\u50A8\u3002");
+    if (!r.ok) throw Error(method + " " + file + " \xB7 HTTP " + r.status);
+    const tag = r.headers.get("etag");
+    return {
+      code: r.status,
+      token: r.headers.get("lock-token"),
+      tag: readTag(c.url, tag),
+      tagIssue: !tag ? "\u7F3A\u5C11 ETag" : /^W\//i.test(tag) ? "\u4EC5\u8FD4\u56DE\u5F31 ETag" : "ETag \u683C\u5F0F\u4E0D\u53D7\u652F\u6301",
+      bytes: method === "GET" ? new Uint8Array(await r.arrayBuffer()) : null
+    };
+  }
+  var createOnly = { "If-None-Match": "*" };
+  var nutstore = (c) => new URL(c.url).origin === "https://dav.jianguoyun.com";
+  var lockBody = new TextEncoder().encode('<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>readye</D:owner></D:lockinfo>');
+  async function create(c, name, bytes) {
+    const tmp = "candidate-" + newID() + ".tmp";
+    const stage = await dav(c, "PUT", tmp, bytes, createOnly);
+    if (stage.code !== 201) throw Error("\u4E34\u65F6\u6587\u4EF6\u521B\u5EFA\u5931\u8D25 \xB7 HTTP " + stage.code);
+    let moved = false;
+    try {
+      const r = await dav(c, "MOVE", tmp, void 0, { Destination: davBase(c.url, c.folder) + name, Overwrite: "F" });
+      if (r.code === 409 || r.code === 412) return { code: 412 };
+      moved = true;
+      if (r.code !== 201) throw Error("\u575A\u679C\u4E91\u672A\u786E\u8BA4\u7981\u6B62\u8986\u76D6 \xB7 HTTP " + r.code);
+      return r;
+    } finally {
+      if (!moved) await dav(c, "DELETE", tmp);
+    }
+  }
+  async function put(c, name, bytes, tag) {
+    if (!nutstore(c)) return dav(c, "PUT", name, bytes, tag ? { "If-Match": tag } : createOnly);
+    if (!tag) return create(c, name, bytes);
+    const lock = await dav(c, "LOCK", name, lockBody, { Depth: "0", Timeout: "Second-60" });
+    if (lock.code === 423) {
+      await new Promise((resolve) => setTimeout(resolve, 400 + Math.random() * 800));
+      return { code: 412, busy: true };
+    }
+    const token = lock.token;
+    if (lock.code !== 200 || !/^<[^<>\s]+>$/.test(token || "")) throw Error("\u575A\u679C\u4E91\u672A\u8FD4\u56DE\u6709\u6548\u7684\u72EC\u5360\u9501\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5");
+    try {
+      return await dav(c, "PUT", name, bytes, { "If-Match": tag, If: "(" + token + ")" });
+    } finally {
+      const release = await dav(c, "UNLOCK", name, void 0, { "Lock-Token": token });
+      if (release.code !== 204) throw Error("\u65E0\u6CD5\u91CA\u653E\u575A\u679C\u4E91\u5199\u9501 \xB7 HTTP " + release.code);
+    }
+  }
+  async function probe(c) {
+    const path = "probe-" + newID() + ".tmp";
+    const first = new Uint8Array([1]), second = new Uint8Array([2, 3]);
+    const fail = (reason) => {
+      throw Error("WebDAV \u68C0\u67E5\u672A\u901A\u8FC7 \xB7 " + reason + "\u3002\u5DF2\u505C\u6B62\u8FDE\u63A5\uFF0C\u672A\u6539\u5199\u5386\u53F2\u3002");
+    };
+    if ((await put(c, path, first)).code === 412) fail("\u65E0\u6CD5\u521B\u5EFA\u4E34\u65F6\u6587\u4EF6\uFF08HTTP 412\uFF09");
+    try {
+      const initial = await dav(c, "GET", path);
+      if (!initial.tag) fail(initial.tagIssue || "\u4E34\u65F6\u6587\u4EF6\u65E0\u6CD5\u8BFB\u53D6");
+      const duplicate = await put(c, path, second);
+      if (duplicate.code !== 412) fail("\u670D\u52A1\u5668\u672A\u62D2\u7EDD\u91CD\u590D\u521B\u5EFA\uFF08HTTP " + duplicate.code + "\uFF09");
+      const updated = await put(c, path, second, initial.tag);
+      if (updated.code === 412) fail("\u670D\u52A1\u5668\u62D2\u7EDD\u5F53\u524D\u7248\u672C\uFF08If-Match\uFF0CHTTP 412\uFF09");
+      const current = await dav(c, "GET", path);
+      if (!current.tag || current.tag === initial.tag || current.bytes.length !== 2 || current.bytes[0] !== 2 || current.bytes[1] !== 3)
+        fail("\u5199\u5165\u540E\u5185\u5BB9\u6216\u7248\u672C\u6807\u8BC6\u672A\u6B63\u786E\u66F4\u65B0");
+      const stale = await put(c, path, first, initial.tag);
+      if (stale.busy) fail("\u6D4B\u8BD5\u6587\u4EF6\u9501\u88AB\u5360\u7528");
+      if (stale.code !== 412) fail("\u670D\u52A1\u5668\u5141\u8BB8\u65E7\u7248\u672C\u8986\u76D6\uFF08If-Match\uFF0CHTTP " + stale.code + "\uFF09");
+    } finally {
+      await dav(c, "DELETE", path);
+    }
+  }
+  async function connection() {
+    const { secret } = await db.get("secret");
+    if (!secret) throw Error("\u8BF7\u5148\u8FDE\u63A5 WebDAV");
+    const c = await unsealLocal(secret);
+    c.folder ??= LEGACY;
+    return c;
+  }
+  function resetGuide(c) {
+    return "\u4EC5\u5728\u786E\u8BA4\u5FD8\u8BB0\u540C\u6B65\u53E3\u4EE4\u540E\u91CD\u7F6E\uFF1A\u5148\u65AD\u5F00\u6240\u6709\u8BBE\u5907\uFF0C\u5728 WebDAV \u5907\u4EFD\u5E76\u79FB\u8D70\u6216\u5220\u9664\u6574\u4E2A " + davBase(c.url, c.folder) + " \u76EE\u5F55\u3002\u4E0D\u8981\u53EA\u5220\u5BC6\u94A5\u6587\u4EF6\uFF0C\u4E5F\u4E0D\u8981\u5220\u9664\u4E0A\u7EA7\u76EE\u5F55\u3002\u518D\u4ECE\u672C\u5730\u5386\u53F2\u6700\u5B8C\u6574\u7684\u8BBE\u5907\u8BBE\u7F6E\u65B0\u53E3\u4EE4\u5E76\u540C\u6B65\u3002\u672A\u4FDD\u7559\u5728\u672C\u5730\u7684\u4E91\u7AEF\u8BB0\u5F55\u5C06\u65E0\u6CD5\u6062\u590D\u3002";
+  }
+  async function openVault(c, pass, bytes) {
+    try {
+      return await unlock(pass, bytes);
+    } catch {
+      throw Error("\u89E3\u5BC6\u5931\u8D25\uFF1A\u540C\u6B65\u53E3\u4EE4\u4E0E\u4E91\u7AEF\u4E0D\u5339\u914D\uFF0C\u6216\u5BC6\u94A5\u6587\u4EF6\u5DF2\u635F\u574F\u3002\u8BF7\u4F7F\u7528\u9996\u6B21\u521B\u5EFA\u65F6\u7684\u53E3\u4EE4\uFF0C\u65E7\u5E93\u6CA1\u6709\u88AB\u8986\u76D6\u3002" + resetGuide(c));
+    }
+  }
+  async function migrate() {
+    const c = await connection();
+    if (c.folder !== LEGACY) throw Error("\u5F53\u524D\u5DF2\u4F7F\u7528 readye/");
+    const header = await dav(c, "GET", VAULT);
+    if (header.code !== 404) {
+      const source = await dav(c, "GET", DAILY);
+      if (!source.bytes) throw Error("\u8BF7\u5148\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u4EE5\u521D\u59CB\u5316 visits.enc\uFF0C\u518D\u8FC1\u79FB\u76EE\u5F55\u3002");
+      await unpack(await dataKey(c.raw), DAILY, source.bytes);
+      const dest = davBase(c.url);
+      for (const f of [VAULT, DAILY]) {
+        if ((await dav({ ...c, folder: CURRENT }, "GET", f)).code !== 404) throw Error("\u76EE\u6807 readye/ \u5DF2\u6709\u6570\u636E\uFF0C\u5DF2\u505C\u6B62\u8FC1\u79FB\u3002\u8BF7\u5148\u5907\u4EFD\u5E76\u6838\u5BF9\u4E24\u4E2A\u76EE\u5F55\u3002");
+      }
+      const moved = await dav(c, "MOVE", "", void 0, { Destination: dest, Overwrite: "F" });
+      if (moved.code !== 201) throw Error("\u76EE\u5F55\u79FB\u52A8\u672A\u786E\u8BA4\uFF0C\u8BF7\u68C0\u67E5 WebDAV \u4E0A\u662F\u5426\u5DF2\u5B58\u5728 readye/\u3002\u4E0D\u8981\u5220\u9664\u4EFB\u4F55\u4E00\u4EFD\u3002");
+    }
+    c.folder = CURRENT;
+    const daily = await dav(c, "GET", DAILY);
+    if (!daily.bytes) throw Error("\u672A\u627E\u5230 readye/visits.enc\uFF0C\u8BF7\u68C0\u67E5\u4E91\u7AEF\u76EE\u5F55");
+    await unpack(await dataKey(c.raw), DAILY, daily.bytes);
+    await db.set({ secret: await sealLocal(c), cursor: null });
+  }
+  async function configure(cfg) {
+    if (!cfg) {
+      await db.remove(["secret", "cursor", "cfg", "status"]);
+      return;
+    }
+    const { url, user, password, pass, minutes } = cfg;
+    const c = { url, user, password, folder: CURRENT };
+    davBase(url);
+    if (!pass) throw Error("\u8BF7\u586B\u5199\u540C\u6B65\u53E3\u4EE4");
+    if (pass === password) throw Error("\u540C\u6B65\u53E3\u4EE4\u4E0D\u80FD\u4E0E\u7F51\u76D8\u5BC6\u7801\u76F8\u540C");
+    let header = await dav(c, "GET", VAULT);
+    if (header.code === 404) {
+      if ((await dav(c, "GET", DAILY)).code !== 404) throw Error("\u4E91\u7AEF\u7F3A\u5C11\u5BC6\u94A5\u6587\u4EF6\uFF0C\u5DF2\u505C\u6B62\u521D\u59CB\u5316\u3002" + resetGuide(c));
+      const old = { ...c, folder: LEGACY };
+      const legacy = await dav(old, "GET", VAULT);
+      if (legacy.code !== 404) {
+        header = legacy;
+        c.folder = LEGACY;
+      } else if ((await dav(old, "GET", DAILY)).code !== 404) throw Error("\u65E7\u5E93\u7F3A\u5C11\u5BC6\u94A5\u6587\u4EF6\u3002" + resetGuide(old));
+    }
+    if (header.code === 404) {
+      await dav(c, "MKCOL");
+      await probe(c);
+      const fresh = await initialize(pass);
+      await put(c, VAULT, fresh.header);
+      header = await dav(c, "GET", VAULT);
+    } else {
+      c.raw = await openVault(c, pass, header.bytes);
+      await probe(c);
+    }
+    c.raw ??= await openVault(c, pass, header.bytes);
+    const key2 = await dataKey(c.raw);
+    const daily = await dav(c, "GET", DAILY);
+    if (daily.code === 404) {
+      const init = { day: today(), blocks: [], rows: [] };
+      if ((await put(c, DAILY, await pack(key2, DAILY, init))).code === 412)
+        await unpack(key2, DAILY, (await dav(c, "GET", DAILY)).bytes);
+    } else await unpack(key2, DAILY, daily.bytes);
+    const secret = await sealLocal(c);
+    await db.set({ cfg: { minutes }, secret, cursor: null, status: null });
+  }
+  function today() {
+    const d = /* @__PURE__ */ new Date();
+    return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
+  }
+  function newer(a, b) {
+    return !b || a.t > b.t || a.t === b.t && !a.v && b.v;
+  }
+  function merge(map, rows) {
+    for (const x of rows) {
+      if (!/^[a-f0-9]{32}$/.test(x.h) || !Number.isSafeInteger(x.t) || typeof x.v !== "boolean") throw Error("\u5386\u53F2\u8BB0\u5F55\u683C\u5F0F\u9519\u8BEF");
+      if (newer(x, map.get(x.h))) map.set(x.h, x);
+    }
+  }
+  async function block(c, key2, name) {
+    if (!/^chunk-[a-f0-9]{32}\.enc$/.test(name)) throw Error("\u5386\u53F2\u7D22\u5F15\u5F02\u5E38");
+    const r = await dav(c, "GET", name);
+    if (r.code === 404) throw Error("\u5386\u53F2\u5757\u5DF2\u53D8\u5316\u6216\u7F3A\u5931\uFF0C\u8BF7\u91CD\u65B0\u540C\u6B65");
+    return unpack(key2, name, r.bytes);
+  }
+  async function archive(c, key2, blocks, rows, cache, created) {
+    const ids = blocks.slice(), tail2 = ids.pop(), map = /* @__PURE__ */ new Map();
+    if (tail2) merge(map, cache.get(tail2) ?? await block(c, key2, tail2));
+    const cap = Math.floor((LIMIT - 64) / 22);
+    let old = tail2;
+    if (tail2 && map.size >= cap) {
+      ids.push(tail2);
+      old = null;
+      map.clear();
+    }
+    merge(map, rows);
+    const all2 = [...map.values()];
+    for (let i = 0; i < all2.length; i += cap) {
+      const file = "chunk-" + newID() + ".enc";
+      const buf = await pack(key2, file, all2.slice(i, i + cap));
+      if ((await put(c, file, buf)).code === 412) throw Error("\u65B0\u5386\u53F2\u5757\u51B2\u7A81");
+      created.push(file);
+      ids.push(file);
+    }
+    return { ids, old };
+  }
+  async function sync() {
+    const c = await connection(), key2 = await dataKey(c.raw);
+    const { scope, cursor, local, dirty } = await records.snapshot((await db.get("cursor")).cursor);
+    const cache = /* @__PURE__ */ new Map();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const cond = !attempt && !local.length && cursor?.tag ? { "If-None-Match": cursor.tag } : {};
+      const r = await dav(c, "GET", DAILY, void 0, cond);
+      if (r.code === 304 && cond["If-None-Match"] || !local.length && r.tag && cursor?.tag === r.tag) return "\u65E0\u53D8\u5316 \xB7 \u4E0A\u4F20 0 \u6761 \xB7 \u4E0B\u8F7D 0 \u6761";
+      if (r.code === 404 && c.folder === LEGACY) throw Error("\u65E7\u76EE\u5F55\u4E0D\u5B58\u5728\uFF0C\u82E5\u5176\u4ED6\u8BBE\u5907\u5DF2\u8FC1\u79FB\uFF0C\u8BF7\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u4EE5\u52A0\u5165 readye/");
+      if (r.code === 404) throw Error("\u7F3A\u5C11\u65B0\u7248\u5386\u53F2\u5E93\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u9875\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u4EE5\u521D\u59CB\u5316 visits.enc\u3002\u65E7\u6587\u4EF6\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002");
+      if (!r.tag) throw Error("\u5171\u4EAB\u6587\u4EF6\u4E22\u5931\u6216\u7F3A\u5C11\u5F3A ETag\uFF0C\u5DF2\u505C\u6B62\u5199\u5165");
+      let daily;
+      try {
+        daily = await unpack(key2, DAILY, r.bytes);
+      } catch {
+        throw Error("\u4E91\u7AEF\u5386\u53F2\u89E3\u5BC6\u5931\u8D25\u3002\u8BF7\u68C0\u67E5\u540C\u6B65\u76EE\u5F55\u6216\u91CD\u65B0\u8FDE\u63A5\uFF0C\u786E\u8BA4\u662F\u5426\u5DF2\u5728\u53E6\u4E00\u7AEF\u91CD\u7F6E\u3002" + resetGuide(c));
+      }
+      const known = new Set(cursor?.blocks || []);
+      const remote = /* @__PURE__ */ new Map();
+      for (const file of daily.blocks) {
+        if (known.has(file)) continue;
+        if (!cache.has(file)) cache.set(file, await block(c, key2, file));
+        merge(remote, cache.get(file));
+      }
+      merge(remote, daily.rows);
+      const push = local.filter((x) => newer(x, remote.get(x.h)));
+      let tag = r.tag, retired = null;
+      if (push.length) {
+        const created = [], day = today();
+        if (day > daily.day) {
+          if (daily.rows.length) {
+            const { ids, old } = await archive(c, key2, daily.blocks, daily.rows, cache, created);
+            daily.blocks = ids;
+            retired = old;
+          }
+          daily.rows = [];
+          daily.day = day;
+        }
+        const map = /* @__PURE__ */ new Map();
+        merge(map, daily.rows);
+        merge(map, push);
+        daily.rows = [...map.values()];
+        const update = await put(c, DAILY, await pack(key2, DAILY, daily), r.tag);
+        if (update.code === 412) {
+          for (const id of created) await dav(c, "DELETE", id).catch(() => {
+          });
+          continue;
+        }
+        tag = update.tag;
+      }
+      const received = await records.apply(remote, dirty, newer);
+      await db.set({ cursor: { tag, blocks: daily.blocks, ...scope ? { scope } : {} } });
+      if (retired) await dav(c, "DELETE", retired).catch(() => {
+      });
+      return "\u4E0A\u4F20 " + push.length + " \u6761 \xB7 \u5408\u5165 " + received + " \u6761 \xB7 \u5386\u53F2 " + daily.blocks.length + " \u5757";
+    }
+    throw Error("\u591A\u7AEF\u8FDE\u7EED\u5199\u5165\uFF0C\u5DF2\u4FDD\u7559\u672C\u5730\u66F4\u6539\uFF0C\u7A0D\u540E\u91CD\u8BD5");
+  }
+  async function shareRules(local) {
+    const c = await connection(), key2 = await dataKey(c.raw);
+    const name = c.folder === LEGACY ? "policy-v3.enc" : "policy.enc";
+    const r = await dav(c, "GET", name);
+    const prior = r.code === 404 && name === "policy.enc" ? await dav(c, "GET", "policy-v3.enc") : null;
+    const previous = prior?.bytes ? await unpack(key2, "policy-v3.enc", prior.bytes) : null;
+    if (!local) {
+      if (r.code !== 404) return unpack(key2, name, r.bytes);
+      if (previous) return previous;
+      const legacy = await dav(c, "GET", "sites.enc");
+      if (legacy.code === 404) throw Error("\u4E91\u7AEF\u6CA1\u6709\u89C4\u5219");
+      return { fallback: "deny", rules: await unpack(key2, "sites.enc", legacy.bytes) };
+    }
+    if (r.code !== 404 && !r.tag) throw Error("\u7B56\u7565\u6587\u4EF6\u7F3A\u5C11\u5F3A ETag");
+    const prev = r.code === 404 ? previous?.rules || [] : (await unpack(key2, name, r.bytes)).rules;
+    const rules = new Map([...prev, ...local.rules].map((x) => [x.origin + x.path, x]));
+    const snapshot = { fallback: local.fallback, rules: [...rules.values()] };
+    if ((await put(c, name, await pack(key2, name, snapshot), r.tag)).code === 412)
+      throw Error("\u5176\u4ED6\u7AEF\u6B63\u5728\u66F4\u65B0\u7B56\u7565\uFF0C\u8BF7\u67E5\u770B\u4E91\u7AEF\u89C4\u5219\u540E\u91CD\u8BD5");
+  }
+
+  // panel.js
+  async function mount(root, chrome) {
+    const $ = (id) => root.getElementById(id);
+    let timer;
+    function toast(msg) {
+      $("toast").textContent = msg;
+      $("toast").hidden = false;
+      clearTimeout(timer);
+      timer = setTimeout(() => $("toast").hidden = true, 4200);
+    }
+    function action(fn) {
+      return async (e) => {
+        e.preventDefault();
+        try {
+          await fn(e);
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    }
+    async function request(type, data = {}) {
+      const res = await chrome.runtime.sendMessage({ type, ...data });
+      if (res.error) throw Error(res.error);
+      return res.value;
+    }
+    async function grant(origin) {
+      if (!await chrome.permissions.request({ origins: [pattern(origin)] })) throw Error("\u672A\u53D6\u5F97\u7F51\u7AD9\u6743\u9650");
+    }
+    async function commit(config, progress = () => {
+    }) {
+      const origins = permissions(config);
+      if (origins.length) {
+        progress("\u6B63\u5728\u8BF7\u6C42\u7F51\u7AD9\u6743\u9650\uFF0C\u8BF7\u5728\u6D4F\u89C8\u5668\u5F39\u7A97\u4E2D\u786E\u8BA4\u2026");
+        if (!await chrome.permissions.request({ origins })) throw Error("\u672A\u6388\u6743\uFF0C\u672A\u66F4\u6539\u7B56\u7565");
+      }
+      progress("\u6B63\u5728\u4FDD\u5B58\u89C4\u5219\u2026");
+      return request("rules", { config });
+    }
+    function upsert(config, rule, prior) {
+      const rules = config.rules.filter((r) => key(r) !== prior && key(r) !== key(rule));
+      return { ...config, rules: [...rules, rule] };
+    }
+    const names = { deny: "\u767D\u540D\u5355 \xB7 \u9ED8\u8BA4\u6392\u9664", allow: "\u9ED1\u540D\u5355 \xB7 \u9ED8\u8BA4\u5141\u8BB8" };
+    const modes = { color: "\u53D8\u8272", fade: "\u6DE1\u5316", tick: "\u6253\u52FE", line: "\u4E0B\u5212\u7EBF", fill: "\u5E95\u8272" };
+    function button(text, fn) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "soft";
+      b.textContent = text;
+      b.onclick = action(fn);
+      return b;
+    }
+    async function status() {
+      const { cfg, status: status2 } = await db.get(["cfg", "status"]);
+      $("sync").disabled = !cfg;
+      $("last").textContent = status2 ? new Date(status2.time).toLocaleString() + " \xB7 " + (status2.error || status2.detail) : cfg ? "\u5C1A\u672A\u540C\u6B65" : "\u672A\u914D\u7F6E WebDAV";
+      if ($("state")) {
+        $("state").textContent = cfg ? cfg.minutes ? "\u6BCF " + cfg.minutes + " \u5206\u949F" : "\u4EC5\u624B\u52A8" : "\u5173\u95ED";
+        $("off").disabled = !cfg;
+        $("sharing").hidden = !cfg;
+      }
+    }
+    $("sync").onclick = action(async () => {
+      $("sync").disabled = true;
+      $("last").textContent = "\u540C\u6B65\u4E2D\u2026";
+      try {
+        await request("sync");
+      } finally {
+        await status();
+      }
+    });
+    chrome.storage.onChanged.addListener((ch) => {
+      if (ch.status) status();
+    });
+    await status();
+    if ($("toggle")) {
+      $("open").onclick = () => chrome.runtime.openOptionsPage();
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      try {
+        let apply = function(target) {
+          return action(async () => {
+            const rule = { ...defaults(origin), ...site || {}, origin, path: target, action: next };
+            await commit(upsert(config, rule));
+            window.close();
+          });
+        };
+        const origin = parseOrigin(tab.url);
+        const config = await prefs(), match = compile(config)(tab.url);
+        $("host").textContent = origin.split("//")[1];
+        const list = match.action === "list";
+        $("note").textContent = (list ? "\u4EC5\u663E\u793A\u7B26\u5408\u89C4\u5219\u7684\u94FE\u63A5\uFF0C\u4E0D\u8BB0\u5F55\u672C\u9875" : labels[match.action]) + "\n" + (match.implicit ? names[config.fallback] : "\u5339\u914D " + key(match));
+        const site = config.rules.find((r) => r.origin === origin && r.path === "/*");
+        const next = match.action === "deny" || list ? "allow" : "deny";
+        const path = match.implicit || match.path === "/*" ? "/*" : match.path;
+        $("toggle").textContent = labels[next] + (path === "/*" ? "\u672C\u7AD9" : "\u6B64\u8DEF\u5F84\u89C4\u5219");
+        $("toggle").disabled = false;
+        $("toggle").onclick = apply(path);
+        if (path !== "/*") {
+          const b = button(labels[next] + "\u672C\u7AD9 \xB7 \u4FDD\u7559\u8DEF\u5F84\u4F8B\u5916", () => {
+          });
+          b.id = "siteToggle";
+          b.onclick = apply("/*");
+          $("toggle").after(b);
+        }
+      } catch {
+        $("toggle").textContent = "\u8BF7\u5728\u666E\u901A\u7F51\u9875\u4E2D\u4F7F\u7528";
+      }
+    } else {
+      let progress = function(text) {
+        $("result").textContent = text;
+      }, showMode = function(fallback) {
+        for (const b of choices) b.setAttribute("aria-pressed", String(b.id === fallback));
+        $("explain").textContent = fallback === "deny" ? "\u53EA\u8BB0\u5F55\u5141\u8BB8\u6216\u4EC5\u8BB0\u5F55\u7684\u5730\u5740\u3002" : "\u9ED8\u8BA4\u8BB0\u5F55\u5E76\u6807\u8BB0\u6240\u6709\u53EF\u8BBF\u95EE\u7684\u7F51\u9875\uFF0C\u8BF7\u6392\u9664\u654F\u611F\u7F51\u7AD9\u3002";
+      }, preview = function() {
+        for (const b of $("modes").children) b.className = b.dataset.mode === mode ? "" : "soft";
+        const c = $("color").value;
+        $("opacity").hidden = mode !== "fade";
+        $("color").hidden = mode === "fade";
+        $("example").textContent = "\u5DF2\u8BFB\u94FE\u63A5" + (mode === "tick" ? " \u2713" : "");
+        $("example").style.cssText = { color: "color:" + c, tick: "color:" + c, fill: "background:" + c + "33", line: "text-decoration:underline 2px " + c, fade: "opacity:" + $("opacity").value / 100 }[mode];
+      }, edit = function(r) {
+        editing = r.origin ? key(r) : null;
+        $("behavior").value = r.action;
+        $("behavior").onchange();
+        $("edit").hidden = false;
+        $("site").value = r.origin;
+        for (const k of ["path", "selector", "color", "opacity"]) $(k).value = r[k];
+        mode = r.mode;
+        preview();
+        $("site").focus();
+      }, clearSecrets = function() {
+        for (const k of ["password", "pass", "confirm"]) $(k).value = "";
+      };
+      let mode, editing, config = await prefs();
+      const choices = [$("allow"), $("deny")];
+      let switching = false;
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && (changes.fallback || changes.rules) && !switching) {
+          progress("");
+          list().catch((e) => progress(e.message));
+        }
+      });
+      for (const b of choices) {
+        b.onclick = action(async () => {
+          if (switching) return;
+          switching = true;
+          for (const item of choices) item.disabled = true;
+          const fallback = b.id;
+          try {
+            const warning = await commit({ ...config, fallback }, progress);
+            await list();
+            progress(warning || "\u5DF2\u542F\u7528" + names[fallback]);
+          } catch (err) {
+            await list();
+            progress("\u5207\u6362\u672A\u5B8C\u6210 \xB7 " + err.message);
+          } finally {
+            switching = false;
+            for (const item of choices) item.disabled = false;
+          }
+        });
+      }
+      $("behavior").onchange = () => $("styling").hidden = $("behavior").value !== "allow";
+      for (const [k, v] of Object.entries(modes)) {
+        const b = button(v, () => {
+          mode = k;
+          preview();
+        });
+        b.dataset.mode = k;
+        $("modes").append(b);
+      }
+      $("color").oninput = $("opacity").oninput = preview;
+      async function list() {
+        $("sites").replaceChildren();
+        config = await prefs();
+        showMode(config.fallback);
+        const rules = config.rules;
+        if (!rules.length) $("sites").append(Object.assign(document.createElement("p"), { textContent: "\u5C1A\u65E0\u4F8B\u5916\u3002\u70B9\u51FB\u300C\u65B0\u589E\u89C4\u5219\u300D\u6DFB\u52A0\u7AD9\u70B9\u3002" }));
+        for (const r of rules) {
+          const row = document.createElement("div"), name = document.createElement("div");
+          row.className = "bar";
+          name.textContent = r.origin;
+          name.append(Object.assign(document.createElement("small"), { textContent: r.path + (r.action === "allow" ? " \xB7 " + modes[r.mode] + (r.selector ? " \xB7 " + r.selector : "") : "") }));
+          const tag = document.createElement("span");
+          tag.textContent = labels[r.action];
+          tag.dataset.action = r.action;
+          row.append(name, tag, button("\u7F16\u8F91", () => edit(r)), button("\u79FB\u9664", async () => {
+            await commit({ ...config, rules: rules.filter((x) => x !== r) });
+            $("edit").hidden = true;
+            await list();
+          }));
+          $("sites").append(row);
+        }
+      }
+      $("new").onclick = () => edit(defaults(""));
+      $("cancel").onclick = () => $("edit").hidden = true;
+      $("edit").onsubmit = action(async () => {
+        const raw = $("site").value.trim(), origin = parseOrigin(raw);
+        const u = new URL(raw.includes("://") ? raw : "https://" + raw);
+        const path = u.pathname !== "/" || u.search || u.hash ? u.pathname + u.search + u.hash : $("path").value.trim();
+        const selector = $("selector").value.trim(), behavior = $("behavior").value;
+        if (!path.startsWith("/")) throw Error("\u8DEF\u5F84\u987B\u4EE5 / \u5F00\u5934");
+        if (selector) document.querySelector(selector);
+        const rule = { origin, path, selector, mode, color: $("color").value, opacity: +$("opacity").value, action: behavior };
+        if (config.rules.some((r) => key(r) === key(rule) && key(rule) !== editing)) throw Error("\u8BE5\u89C4\u5219\u5DF2\u5B58\u5728\uFF0C\u8BF7\u7F16\u8F91\u539F\u89C4\u5219");
+        await commit(upsert(config, rule, editing));
+        $("edit").hidden = true;
+        await list();
+        toast("\u5DF2\u4FDD\u5B58");
+      });
+      await list();
+      const { cfg } = await db.get("cfg");
+      if (cfg) {
+        $("minutes").value = cfg.minutes;
+        const info = await request("info").catch(() => null);
+        if (info) for (const k of ["url", "user"]) $(k).value = info[k];
+      }
+      let pending;
+      $("share").onclick = action(async () => {
+        await request("share");
+        toast("\u5DF2\u5408\u5E76\u5230\u4E91\u7AEF");
+      });
+      $("fetchRules").onclick = action(async () => {
+        $("incoming").hidden = true;
+        pending = policy(await request("fetchRules"));
+        for (const r of pending.rules) if (r.selector) document.querySelector(r.selector);
+        $("summary").textContent = [names[pending.fallback], ...pending.rules.map((r) => key(r) + " \xB7 " + labels[r.action] + " \xB7 " + modes[r.mode] + " " + r.selector)].join("\n") + (pending.fallback === "allow" ? "\n\u5BFC\u5165\u5C06\u7533\u8BF7\u5168\u90E8\u7F51\u7AD9\u8BBF\u95EE\u6743\u9650\u3002" : "");
+        $("incoming").hidden = false;
+      });
+      $("apply").onclick = action(async () => {
+        const rules = new Map([...config.rules, ...pending.rules].map((r) => [key(r), r]));
+        await commit({ fallback: pending.fallback, rules: [...rules.values()] });
+        $("incoming").hidden = true;
+        await list();
+        toast("\u5DF2\u5408\u5E76\u5230\u672C\u673A");
+      });
+      $("url").oninput = $("user").oninput = clearSecrets;
+      $("minutes").onchange = action(async () => {
+        await request("interval", { minutes: +$("minutes").value });
+        await status();
+      });
+      async function showFolder() {
+        const info = await request("info").catch(() => null);
+        $("folder").textContent = info ? "\u4E91\u7AEF\u76EE\u5F55 \xB7 " + davBase(info.url, info.folder) : "\u5C06\u4F7F\u7528 readye/\uFF0C\u5DF2\u6709\u65E7\u5E93\u4F1A\u81EA\u52A8\u8BC6\u522B\u3002";
+        $("migrate").hidden = info?.folder !== "ReadDye-v2";
+      }
+      $("migrate").onclick = action(async () => {
+        if (!confirm("\u8BF7\u5148\u5907\u4EFD\u3001\u505C\u7528\u5176\u4ED6\u7AEF\u540C\u6B65\uFF0C\u5E76\u786E\u8BA4\u76EE\u6807 readye/ \u4E0D\u5B58\u5728\u3002\u5C06\u628A ReadDye-v2/ \u6574\u4E2A\u6539\u540D\u4E3A readye/\uFF0C\u5176\u4ED6\u7AEF\u9700\u8981\u5347\u7EA7\u540E\u91CD\u65B0\u8FDE\u63A5\u3002\u7EE7\u7EED\u5417\uFF1F")) return;
+        await request("migrate");
+        await showFolder();
+        toast("\u5DF2\u5207\u6362\u5230 readye/");
+      });
+      await showFolder();
+      $("dav").onsubmit = action(async () => {
+        $("failure").textContent = "";
+        if ($("pass").value !== $("confirm").value) {
+          $("failure").textContent = "\u4E24\u6B21\u8F93\u5165\u7684\u540C\u6B65\u53E3\u4EE4\u4E0D\u540C\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u3002\u672A\u8FDE\u63A5\u7F51\u76D8\u3002";
+          return;
+        }
+        const cfg2 = { pass: $("pass").value, url: $("url").value.trim(), user: $("user").value.trim(), password: $("password").value, minutes: +$("minutes").value };
+        await grant(davBase(cfg2.url));
+        const submit = $("dav").querySelector("button:last-child");
+        submit.disabled = true;
+        submit.textContent = "\u9A8C\u8BC1\u4E2D\u2026";
+        try {
+          await request("config", { cfg: cfg2 });
+          $("incoming").hidden = true;
+          clearSecrets();
+          await status();
+          toast("\u5DF2\u9A8C\u8BC1\u5E76\u8FDE\u63A5\uFF0C\u53EF\u7ACB\u5373\u540C\u6B65");
+          await showFolder();
+        } catch (e) {
+          $("failure").textContent = e.message || String(e);
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "\u9A8C\u8BC1\u5E76\u8FDE\u63A5";
+        }
+      });
+      $("off").onclick = action(async () => {
+        await request("config", { cfg: null });
+        $("dav").reset();
+        await status();
+        await showFolder();
+        toast("\u5DF2\u65AD\u5F00\u8FDE\u63A5");
+      });
+    }
+  }
+
+  // inline:assets
+  function startReadyeMarker(chrome) {
+    if (globalThis.__readye) return;
+    globalThis.__readye = true;
+    const attr = "data-readye-seen", style = document.createElement("style");
+    const send = async (type, fields = {}) => (await chrome.runtime.sendMessage({ type, href: location.href, ...fields })).value;
+    let rule, version = 0, timer, last = location.href, seen = /* @__PURE__ */ new WeakMap();
+    function clear() {
+      for (const a of document.querySelectorAll("[" + attr + "]")) a.removeAttribute(attr);
+      style.remove();
+      seen = /* @__PURE__ */ new WeakMap();
+    }
+    function paint() {
+      const a = "a[" + attr + "][" + attr + "]";
+      const tint = a + " {color:" + rule.color + " !important}";
+      style.textContent = {
+        color: tint + a + " :is(span,strong,b,em){color:inherit!important}",
+        fade: a + "{opacity:" + rule.opacity / 100 + "!important}",
+        tick: a + '::after{content:" \u2713"!important;color:' + rule.color + "!important;font-weight:bold!important}",
+        line: a + "{text-decoration:underline 2px " + rule.color + "!important;text-underline-offset:3px!important}",
+        fill: a + "{background-color:" + rule.color + "33!important;border-radius:3px!important}"
+      }[rule.mode];
+      (document.head || document.documentElement).append(style);
+    }
+    async function scan() {
+      if (!rule || rule.action === "record" || !chrome.runtime?.id) return;
+      const token = ++version;
+      const list = [...document.links].filter((a) => a.tagName === "A" && (!rule.selector || a.matches(rule.selector)) && seen.get(a) !== a.href);
+      for (let i = 0; i < list.length; i += 300) {
+        const batch = list.slice(i, i + 300), urls = batch.map((a) => a.href);
+        const flags = await send("check", { urls });
+        if (token !== version || !flags) return;
+        batch.forEach((a, j) => {
+          if (a.href === urls[j]) {
+            seen.set(a, urls[j]);
+            a.toggleAttribute(attr, flags[j]);
+          }
+        });
+      }
+    }
+    function queue() {
+      if (!timer) timer = setTimeout(() => {
+        timer = null;
+        scan().catch(() => {
+        });
+      }, 120);
+    }
+    async function refresh2() {
+      const url = location.href, next = await send("init");
+      if (url !== location.href) return;
+      version++;
+      if (JSON.stringify(next) !== JSON.stringify(rule)) {
+        clear();
+        rule = next;
+        if (rule && rule.action !== "record") paint();
+      }
+      seen = /* @__PURE__ */ new WeakMap();
+      queue();
+    }
+    const observer = new MutationObserver(queue);
+    observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["href"] });
+    chrome.runtime.onMessage.addListener((m) => {
+      if (m.refresh) refresh2().catch(clear);
+    });
+    addEventListener("pageshow", () => refresh2().catch(clear));
+    globalThis.navigation?.addEventListener("navigatesuccess", () => {
+      if (location.href === last) return;
+      last = location.href;
+      clear();
+      rule = null;
+      if (!document.prerendering) send("visit").catch(() => {
+      });
+      refresh2().catch(clear);
+    });
+    refresh2().catch(clear);
+  }
+  var paintPage = startReadyeMarker;
+  var markup = '<main><header><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAHtklEQVR4AdXBa6zeBWHA4ed39r62JetpMUHRtVDoGKS6sRbE+YXEbRYNbrg5zD7MxE33YaBuSNgmYSodC2YiOIRIJoYskM3sgspEWy7u8sGRXZSNyyYUpZQCGyOWFno7rWfv4d9kzYmUFgXC83i5y0H8/KnrF+Ds2Zyh2TVYKQvMCRmEDDIIGYQMMggZhAwy5161sWzADbetf+s2zyLP4i2nbDhnttlLMS1kkEHIIGSQQcggZJBByCBkkEHInN3qivjYrV89Y7d5Ms/aNbccNWv2S/ImGYQMMggZhAwyCBmEDDIIGYQMMggZZM4D6qxbv7L2HgfIAdauvvUozf49VgkZhAwyCBmEDDIIGYQMMggZhAwyCBmEzHlcvfmWm99yj/2mHCC+lFYlSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSToq1p9x5m3T9puy31tX33ZOelOSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJElaFpfab8rE2376awvSpUmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSznnb229faWLKRJydppMkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSe8zMWUinZEkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZLWmhiZSGu8/KwxMTKRVnoZ+oW3/8PKkYm0wEts9SlHevd7VxiPp9x04xa3bnjMIVg4MpG8lFafutSF61YZj6fMef95J9j80A7f+q/tnsuUiSRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJXn/yUheuW2U8nnKg1accKUmSJEmSJBl5Rl4Ky49d5II/ONF4PGW+O//tSeS5jEwkL7ajX7vQJZ98vemlY/PdcN1D7vvPp1Sey8hE8mJasnTkw394kumlY/Ot/9v/9oXPP6JyKEYmkhfLEUf8iIsvf53lKxaZ7x9v/1/XXvWg5FCNTCQvhvE4H/roCZavWGS+f//XJ11z+Xckh2NkInkx/N4f/YST37DEfPfd+5Q//uj99s5QORwjE8nBjMc56z2vcerpS91/91P+6tpHbNu61+F4728f4+Q3LDHfw5t2+sRHNto7Q3K4RiZycO94z2v8ym++1pzjTjzCqjWLrTv3Ptu2zjgU7z53ubXveJX5nnh8j3Xn32f7k3uV52XKRJIkSZIkyamnL3WgZcct8pGrT3T0jy2UJEmSJEmy9pde5cyzX22+bVv3+vjvb7R9615JkiRJkiRJkiRJkkyZSJIkSZIkuf+up8237LiF1v3pSZYfd4QkSZIkefOZR/mN3znGfDMzsy45/35bNu2SJEmSJEmSJEmSJEkyZSJJkiRJkuTGzz5my7d3mW/6yJGLrj7BsuMWSZIkOfm0JX79vOXmm5mZdflF37blwV2SJEmSJEmSJEmSJEmSKRNJkiRJkiTbv7vPJb+10X/csd1800tHLrrqBKtWL5Ykq1Yv9qFLjzceZ75PX/ygu/5luyRJkiRJkiRJkiRJkiSZMpEkSZIkSZI8tXWfKy540F13bDff9NKR3718pZ9647RlKxb5wLoVxuPM92d/ssU3v75NkiRJkiRJkiRJkiRJkiQjE8mh2Ldn1hUXbHLeZcf6yTcudqDxOOd9/Dg7n95neunIfH/52cfc/sUnVH6YpkwkSZIkSZIkSbJvZtanLtjk9r95wnzjcaaXjsx3+xefcPOfPy5JkiRJkiRJkiRJkiRJkiQZmUgOx749XH/Zo8jPvfOVDubrt2x1/aceVXkhjDwjz8f1n3xU8bO//Erfz93//JTrPvEI8kIZmUier+sve8wj39nj184/2oEeuGenKy/cbO8MlRfKyETyg/jajd8151c/+GqjcTbdt8uVH95s7wzJnAU/s8eid+4wteR7npFn9b0np+z46yPsufMVnsvIRPKD+rsvbHXHLdssPnLkf7bsISpzRsfuteTiJx26fcYnbbP1vCPt3TxyMCMTyQ/Drqdn7doxIznQgtN3O1yNZy04bY99m8cOZmQieSHt2/gKPO1wzdy9QHIwUybSvUmSJEmSJEmSJEmSJEmSJEmSzPzTQrs+/6Nmd+RQzO7Izr9YbN+3XiFJkiRJkmu/fOI9IxNpI1Z5Ae28btrO66bJIGQQMsggysE8YGJkIm3AL3p52WBiykTckHYnSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZI+Z2LKxDV3/vi2dEWSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSJEmSpJuu+fLKb5iY8v8+lh5IkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJ23Cu/abs95lvHr8bZ6XHkyRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiTtxrs+c/PxD9sv85y75sHXpfWyTAYhgwxCBiGDDEIGIYMMQgYhgwxCBpmzbbbZd139lRUbHCDfx/tP2TSNS6tzzAkZZBAyCBlkEDIIGWQQMggZZBDyjNlmb8K5V3312IfNk4P4wKkPrcT7ZG1ZY04GIYOQQQYhg5BBBiGDkEGeMZsHZAM+9+n1x3zDs8hh+OBpm1fKQnNCBiGDDEIGIYMMQgYhg7jyluX3OET/B/13fk3piFkUAAAAAElFTkSuQmCC"><strong>\u9605\u67D3 <small>readye</small></strong><span class="spacer"></span><small>\u811A\u672C\u7248 0.5.0</small></header>\n<h1>\u5DF2\u8BFB\u6807\u8BB0</h1><p>\u5148\u8BBE\u5B9A\u9ED8\u8BA4\u884C\u4E3A\uFF0C\u518D\u4E3A\u7F51\u7AD9\u6216\u8DEF\u5F84\u6DFB\u52A0\u4F8B\u5916\u3002</p>\n<section><h2>\u9ED8\u8BA4\u7B56\u7565</h2>\n<div class="grid" id="choices"><button id="deny" aria-pressed="true">\u767D\u540D\u5355 \xB7 \u9ED8\u8BA4\u6392\u9664</button><button id="allow" aria-pressed="false">\u9ED1\u540D\u5355 \xB7 \u9ED8\u8BA4\u5141\u8BB8</button></div>\n<p id="explain"></p><div role="status" id="result"></div><p>\u4EC5\u5BF9\u5DF2\u6388\u6743\u7ED9\u811A\u672C\u7BA1\u7406\u5668\u7684 HTTPS \u9875\u9762\u751F\u6548\u3002\u65E2\u6709\u89C4\u5219\u7EE7\u7EED\u751F\u6548\u3002</p></section>\n<section><div class="bar"><h2>\u81EA\u5B9A\u4E49\u89C4\u5219</h2><button id="new">\uFF0B \u65B0\u589E\u89C4\u5219</button></div>\n<div id="sites"></div>\n<form id="edit" hidden>\n<div class="grid"><label>\u57DF\u540D\u6216\u7F51\u5740<input id="site" placeholder="*.example.com" required></label>\n<label>\u76EE\u6807\u8DEF\u5F84 \xB7 * \u5339\u914D\u4EFB\u610F\u5B57\u7B26<input id="path" placeholder="/t/*" value="/*" maxlength="2048" required></label></div>\n<label>\u884C\u4E3A<select id="behavior"><option value="allow">\u5141\u8BB8 \xB7 \u8BB0\u5F55\u8BBF\u95EE\u5E76\u663E\u793A\u6807\u8BB0</option><option value="record">\u4EC5\u8BB0\u5F55 \xB7 \u9875\u9762\u4E0D\u663E\u793A\u6807\u8BB0</option><option value="deny">\u6392\u9664 \xB7 \u4E0D\u8BB0\u5F55\u4E5F\u4E0D\u663E\u793A</option></select></label>\n<div id="styling"><label>\u4EC5\u6807\u8BB0\u5339\u914D\u7684\u94FE\u63A5 \xB7 \u53EF\u9009 CSS \u9009\u62E9\u5668<input id="selector" placeholder=".item_title a"></label>\n<div class="bar" id="modes"></div>\n<div class="bar sample"><span>\u672A\u8BFB\u94FE\u63A5</span><span id="example">\u5DF2\u8BFB\u94FE\u63A5</span><span class="spacer"></span><input type="color" title="\u6807\u8BB0\u989C\u8272" id="color"><input type="range" title="\u4E0D\u900F\u660E\u5EA6" id="opacity" min="15" max="90"></div></div>\n<div class="bar"><span class="spacer"></span><button type="button" class="soft" id="cancel">\u53D6\u6D88</button><button>\u4FDD\u5B58\u89C4\u5219</button></div>\n</form></section>\n<section><div class="bar"><h2>WebDAV \xB7 \u7AEF\u5230\u7AEF\u52A0\u5BC6</h2><span id="state"></span></div>\n<p>\u5404\u8BBE\u5907\u4F7F\u7528\u540C\u4E00\u76EE\u5F55\u3002\u81EA\u52A8\u5408\u5E76\u5DF2\u8BFB\u548C\u53D6\u6D88\u5DF2\u8BFB\u8BB0\u5F55\u3002\u7B56\u7565\u3001\u89C4\u5219\u4E0E\u6837\u5F0F\u53EF\u5728\u4E0B\u65B9\u624B\u52A8\u4F20\u9012\u3002</p>\n<p id="folder"></p><button id="migrate" class="soft" hidden>\u8FC1\u79FB\u65E7\u76EE\u5F55</button><form id="dav">\n<label>\u670D\u52A1\u5668\u76EE\u5F55<input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/" required></label>\n<div class="grid"><label>\u8D26\u53F7<input id="user" autocomplete="off"></label><label>\u5E94\u7528\u5BC6\u7801<input type="password" id="password" autocomplete="new-password"></label></div>\n<div class="grid"><label>\u81EA\u5B9A\u4E49\u540C\u6B65\u53E3\u4EE4<input id="pass" type="password" autocomplete="new-password" placeholder="\u5EFA\u8BAE\u4F7F\u7528\u72EC\u7ACB\u957F\u53E3\u4EE4" required></label><label>\u786E\u8BA4\u540C\u6B65\u53E3\u4EE4<input id="confirm" type="password" autocomplete="new-password" required></label></div>\n<label>\u68C0\u67E5\u9891\u7387<select id="minutes"><option value="0">\u4EC5\u624B\u52A8</option><option value="1">\u6BCF\u5206\u949F</option><option value="5" selected>\u6BCF 5 \u5206\u949F</option><option value="15">\u6BCF 15 \u5206\u949F</option><option value="60">\u6BCF\u5C0F\u65F6</option></select></label>\n<p>\u5404\u7AEF\u4F7F\u7528\u540C\u4E00\u540C\u6B65\u53E3\u4EE4\u3002\u8BF7\u5355\u72EC\u4FDD\u7BA1\uFF0C\u9057\u5931\u540E\u65E0\u6CD5\u901A\u8FC7\u8D26\u53F7\u627E\u56DE\u3002\u51ED\u636E\u5BC6\u6587\u4E0E\u672C\u673A\u5BC6\u94A5\u540C\u5B58\u811A\u672C\u7BA1\u7406\u5668\u3002\u8BF7\u4F7F\u7528\u4E13\u7528\u5E94\u7528\u5BC6\u7801\u3002\u8FDE\u63A5\u4F1A\u9A8C\u8BC1\u6761\u4EF6\u5199\u5165\uFF0C\u5E76\u5728\u7A7A\u76EE\u5F55\u521D\u59CB\u5316\u5BC6\u94A5\u3002\u672C\u7248\u4ECE\u65B0\u5386\u53F2\u5E93\u5F00\u59CB\uFF0C\u4E0D\u5BFC\u5165\u65E7\u8BB0\u5F55\u3002\u5347\u7EA7\u540E\u8BF7\u7528\u539F\u53E3\u4EE4\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u3002</p>\n<div class="bar"><button type="button" id="off" class="soft">\u65AD\u5F00</button><span class="spacer"></span><button type="button" class="soft" id="sync">\u7ACB\u5373\u540C\u6B65</button><button>\u9A8C\u8BC1\u5E76\u8FDE\u63A5</button></div></form>\n<div id="failure" role="alert"></div><div id="last"></div></section>\n<section id="sharing" hidden><h2>\u7B56\u7565\u3001\u89C4\u5219\u4E0E\u6837\u5F0F</h2>\n<p>\u4E0A\u4F20\u4F1A\u66F4\u65B0\u4E91\u7AEF\u9ED8\u8BA4\u7B56\u7565\u548C\u540C\u8DEF\u5F84\u89C4\u5219\uFF0C\u4FDD\u7559\u5176\u4ED6\u89C4\u5219\u3002\u5BFC\u5165\u524D\u53EF\u9884\u89C8\uFF0C\u5220\u9664\u4E0D\u4F1A\u8DE8\u7AEF\u4F20\u64AD\u3002</p>\n<div class="bar"><button id="share" class="soft">\u4E0A\u4F20\u672C\u673A\u89C4\u5219</button><button id="fetchRules" class="soft">\u67E5\u770B\u4E91\u7AEF\u89C4\u5219</button></div>\n<div id="incoming" hidden><p id="summary" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><button id="apply">\u6388\u6743\u5E76\u5408\u5165\u672C\u673A</button></div></section>\n<p>\u6309\u4F4F Option + Shift \u70B9\u51FB\u5141\u8BB8\u7684\u94FE\u63A5\uFF0C\u53EF\u5207\u6362\u5DF2\u8BFB\u4E0E\u672A\u8BFB\u3002\u5220\u9664\u89C4\u5219\u4F1A\u6062\u590D\u5176\u4ED6\u5339\u914D\u89C4\u5219\u6216\u9ED8\u8BA4\u7B56\u7565\uFF0C\u5DF2\u6709\u8BB0\u5F55\u4FDD\u7559\u3002</p>\n</main><div id="toast" hidden></div>';
+  var styles = "*{box-sizing:border-box}.app{--ink:#232338;--muted:#737386;--line:#e6e5ef;--paper:white;--bg:#f6f6fb;--primary:#5942c8;--wash:#f0edff;margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,sans-serif}\nmain{width:min(690px,94%);margin:32px auto 70px}\nheader,.bar{display:flex;align-items:center;gap:12px}header{padding-bottom:18px;border-bottom:1px solid var(--line)}header img{width:34px}strong{font-size:19px}small,p,#last{font-size:13px;color:var(--muted);font-weight:400}p{margin:6px 0 16px}.spacer,h2{flex:1}h1{font-size:27px;margin:26px 0 0}h2{font-size:17px;margin:0;overflow-wrap:anywhere}\nsection{background:var(--paper);padding:22px 24px;margin-top:18px;border-radius:18px;border:1px solid var(--line);box-shadow:0 4px 10px #22203f04}\nbutton,input,select{font:inherit;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:inherit;padding:8px 12px;min-width:0}button{cursor:pointer;background:#5c43ce;color:white;border:0;white-space:nowrap;font-weight:550;font-size:13px}button:hover{filter:brightness(.93)}button:disabled{opacity:.55;cursor:default}.soft{background:var(--wash);color:var(--primary)}\nlabel{display:block;font-size:13px;margin:12px 0 0}label input,select{display:block;width:100%;margin-top:5px;font-size:14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}\n#sites>div,#edit{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}#sites div div{flex:1;overflow-wrap:anywhere}#sites small{display:block}.sample{background:var(--bg);padding:18px;margin:14px 0;border-radius:10px}\ninput[type=color]{width:44px;height:34px;padding:3px}#modes{margin-top:18px;gap:6px}#modes button{flex:1}\n#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);width:max-content;max-width:95%;background:#26243a;color:white;padding:10px 18px;border-radius:10px;overflow-wrap:anywhere}\n#state{font-size:12px;color:var(--primary);background:var(--wash);border-radius:20px;padding:3px 10px}\n#last:not(:empty){margin-top:12px;overflow-wrap:anywhere}.popup{width:310px;background:var(--paper);padding:16px}.popup header{padding-bottom:12px}.popup h2{margin-top:14px}.popup #toggle{width:100%;padding:10px}.popup .bar{margin-top:12px;justify-content:space-between}.popup #last{margin:0;font-size:12px}.popup #toast{font-size:12px}\n@media(prefers-color-scheme:dark){.app{--ink:#efedf9;--muted:#aca9bd;--line:#393747;--paper:#22212c;--bg:#191820;--primary:#b7a7ff;--wash:#373050;color-scheme:dark}}\n\n#choices{margin:14px 0}#choices button{padding:13px;border:1px solid transparent}\n#choices [aria-pressed=false]{background:var(--bg);color:var(--ink);border-color:var(--line)}\n#choices+p{color:var(--primary);margin-bottom:0}\n#choices+p+p{margin-bottom:0}\n#sites [data-action]{font-size:12px;border-radius:8px;padding:3px 8px;background:var(--wash);color:var(--primary)}\n#sites [data-action=deny]{color:#b32939;background:#ffe9ea}\n#sites [data-action=record]{color:#7a5201;background:#fff1c9}\n#note{overflow-wrap:anywhere;white-space:pre-line}\n#siteToggle{width:100%;margin-top:8px}\n#result:not(:empty){font-size:13px;font-weight:550;margin:7px 0;color:var(--primary)}\n#failure:not(:empty){padding:14px;background:#fff0e9;color:#932f12;border-radius:10px;margin-top:14px}\n#failure,#folder{overflow-wrap:anywhere}\n@media(max-width:540px){\n  main{width:94%;margin:14px auto 40px}\n  section{padding:16px 12px}\n  .grid:not(#choices){grid-template-columns:1fr;gap:0}\n  .bar{gap:6px;flex-wrap:wrap}\n  #choices{gap:6px}\n  #choices button,#modes button{padding:10px 6px}\n  label input,select{font-size:16px}\n  #sites div div{min-width:115px}\n  #summary{font-size:13px}\n}\n .app{min-height:100vh;display:flow-root} [hidden]{display:none!important}";
+
+  // userscript/main.js
+  var settingsURL = "https://example.com/#readye";
+  var onSettings = location.href === settingsURL;
+  var refresh = () => {
+  };
+  var busy = false;
+  var listeners = [];
+  var tail = Promise.resolve();
+  function serial(fn) {
+    const task = tail.then(fn);
+    tail = task.catch(() => {
+    });
+    return task;
+  }
+  async function doSync(manual) {
+    if (busy) return;
+    const { cfg, checked = 0, lease } = await storage.get(["cfg", "checked", "lease"]);
+    if (!cfg || !manual && (!cfg.minutes || Date.now() - checked < cfg.minutes * 6e4)) return;
+    if (lease?.until > Date.now()) throw Error("\u53E6\u4E00\u4E2A\u9875\u9762\u6B63\u5728\u540C\u6B65\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5");
+    busy = true;
+    const id = newID();
+    try {
+      await storage.set({ lease: { id, until: Date.now() + 9e4 } });
+      if ((await storage.get("lease")).lease?.id !== id) return;
+      await storage.set({ checked: Date.now() });
+      const detail = await sync();
+      await storage.set({ status: { detail, time: Date.now() } });
+      refresh();
+      return detail;
+    } catch (e) {
+      await storage.set({ status: { error: e.message, time: Date.now() } });
+      throw e;
+    } finally {
+      busy = false;
+      if ((await storage.get("lease")).lease?.id === id) await storage.remove("lease");
+      for (const notify of listeners) notify({ status: true }, "local");
+    }
+  }
+  async function settings(m) {
+    if (!onSettings || location.href !== settingsURL) throw Error("\u8BF7\u91CD\u65B0\u6253\u5F00\u8BBE\u7F6E\u9875");
+    switch (m.type) {
+      case "rules":
+        return storage.set(policy(m.config));
+      case "info": {
+        const { url, user, folder } = await connection();
+        return { url, user, folder };
+      }
+      case "config":
+        await configure(m.cfg);
+        await storage.remove("checked");
+        return;
+      case "migrate":
+        return migrate();
+      case "interval":
+        return storage.set({ cfg: { minutes: m.minutes } });
+      case "sync":
+        return doSync(true);
+      case "share":
+        return shareRules(await prefs());
+      case "fetchRules":
+        return shareRules();
+    }
+  }
+  async function page(m) {
+    const resolve = compile(await prefs()), rule = resolve(location.href);
+    if (rule.action === "deny") return;
+    if (m.type === "init") return rule;
+    if (m.type === "visit" && m.href === location.href) {
+      if (await mark(m.href)) refresh();
+    }
+    if (m.type === "check" && rule.action !== "record") return check(m.urls, resolve);
+  }
+  var bridge = {
+    storage: { onChanged: { addListener: (fn) => listeners.push(fn) } },
+    permissions: { request: async () => true },
+    runtime: {
+      id: "readye",
+      onMessage: { addListener: (fn) => refresh = () => fn({ refresh: true }) },
+      async sendMessage(m) {
+        try {
+          return { value: await serial(() => onSettings ? settings(m) : page(m)) };
+        } catch (e) {
+          return { error: e.message || String(e) };
+        }
+      }
+    }
+  };
+  async function start() {
+    if (self !== top) return;
+    if (onSettings) {
+      const host = document.createElement("div");
+      const root = host.attachShadow({ mode: "closed" });
+      root.innerHTML = "<style>" + styles + '</style><div class="app">' + markup + "</div>";
+      document.title = "\u9605\u67D3 \xB7 readye";
+      document.body.replaceChildren(host);
+      document.body.style.margin = "0";
+      for (const event of ["keydown", "keyup", "input", "paste", "change"]) root.addEventListener(event, (e) => e.stopPropagation());
+      await mount(root, bridge);
+    } else {
+      paintPage(bridge);
+      if (document.prerendering) document.addEventListener("prerenderingchange", () => bridge.runtime.sendMessage({ type: "visit", href: location.href }), { once: true });
+      else await bridge.runtime.sendMessage({ type: "visit", href: location.href });
+      if (typeof GM_registerMenuCommand === "function") GM_registerMenuCommand("\u9605\u67D3\u8BBE\u7F6E", () => GM.openInTab(settingsURL));
+      document.addEventListener("click", (event) => {
+        if (!event.isTrusted || !event.altKey || !event.shiftKey) return;
+        const a = event.target.closest?.("a[href]");
+        if (!a) return;
+        event.preventDefault();
+        serial(async () => {
+          if (["allow", "list"].includes(compile(await prefs())(location.href).action) && await mark(a.href, true)) refresh();
+        }).catch(() => {
+        });
+      }, true);
+      if (!globalThis.navigation) {
+        let last = location.href;
+        setInterval(() => {
+          if (last !== location.href) {
+            last = location.href;
+            bridge.runtime.sendMessage({ type: "visit", href: last }).then(refresh);
+          }
+        }, 1e3);
+      }
+    }
+    function tick() {
+      if (document.visibilityState !== "visible") return;
+      refresh();
+      serial(() => doSync(false)).catch(() => {
+      });
+    }
+    document.addEventListener("visibilitychange", tick);
+    setInterval(tick, 6e4);
+    tick();
+  }
+  start().catch((e) => console.warn("readye", e.message));
+})();
