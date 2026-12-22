@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         readye · 阅染
 // @namespace    https://github.com/n063h/readye
-// @version      0.6.2
+// @version      0.6.4
 // @updateURL    https://n063h.github.io/readye-releases/downloads/readye.meta.js
 // @downloadURL  https://n063h.github.io/readye-releases/downloads/readye.user.js
 // @description  已读链接标记与加密同步。打开 https://example.com/#readye 设置。
@@ -1194,12 +1194,10 @@ SOFTWARE.
   var DAILY = "visits.enc";
   var VAULT = "vault.bin";
   var LIMIT = 5 * 1024 * 1024;
-  var CURRENT = "readye";
-  var LEGACY = "ReadDye-v2";
-  function davBase(raw, folder = CURRENT) {
+  function davBase(raw) {
     const u = new URL(raw);
     if (u.search || u.hash || u.username || u.password || !(u.protocol === "https:" || u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))) throw Error("\u8BF7\u4F7F\u7528 HTTPS \u76EE\u5F55\u5730\u5740\uFF0C\u672C\u673A\u6D4B\u8BD5\u53EF\u7528 HTTP");
-    return u.href.replace(/\/+$/, "") + "/" + folder + "/";
+    return u.href.replace(/\/+$/, "").replace(/\/readye$/i, "") + "/readye/";
   }
   function readTag(url, raw) {
     const value = raw?.trim();
@@ -1213,7 +1211,7 @@ SOFTWARE.
     const headers = { ...conditions };
     if (c.user) headers.Authorization = "Basic " + btoa(String.fromCharCode(...new TextEncoder().encode(c.user + ":" + c.password)));
     if (body) headers["Content-Type"] = method === "LOCK" ? "application/xml" : "application/octet-stream";
-    const r = await transport(davBase(c.url, c.folder) + file, {
+    const r = await transport(davBase(c.url) + file, {
       method,
       headers,
       body,
@@ -1256,7 +1254,7 @@ SOFTWARE.
     if (stage.code !== 201) throw Error("\u4E34\u65F6\u6587\u4EF6\u521B\u5EFA\u5931\u8D25 \xB7 HTTP " + stage.code);
     let moved = false;
     try {
-      const r = await dav(c, "MOVE", tmp, void 0, { Destination: davBase(c.url, c.folder) + name, Overwrite: "F" });
+      const r = await dav(c, "MOVE", tmp, void 0, { Destination: davBase(c.url) + name, Overwrite: "F" });
       if (r.code === 409 || r.code === 412) return { code: 412 };
       moved = true;
       if (r.code !== 201) throw Error("\u575A\u679C\u4E91\u672A\u786E\u8BA4\u7981\u6B62\u8986\u76D6 \xB7 HTTP " + r.code);
@@ -1309,40 +1307,17 @@ SOFTWARE.
   async function connection() {
     const { secret } = await db.get("secret");
     if (!secret) throw Error("\u8BF7\u5148\u8FDE\u63A5 WebDAV");
-    const c = await unsealLocal(secret);
-    c.folder ??= LEGACY;
-    return c;
+    return unsealLocal(secret);
   }
   function resetGuide(c) {
-    return "\u4EC5\u5728\u786E\u8BA4\u5FD8\u8BB0\u540C\u6B65\u53E3\u4EE4\u540E\u91CD\u7F6E\uFF1A\u5148\u65AD\u5F00\u6240\u6709\u8BBE\u5907\uFF0C\u5728 WebDAV \u5907\u4EFD\u5E76\u79FB\u8D70\u6216\u5220\u9664\u6574\u4E2A " + davBase(c.url, c.folder) + " \u76EE\u5F55\u3002\u4E0D\u8981\u53EA\u5220\u5BC6\u94A5\u6587\u4EF6\uFF0C\u4E5F\u4E0D\u8981\u5220\u9664\u4E0A\u7EA7\u76EE\u5F55\u3002\u518D\u4ECE\u672C\u5730\u5386\u53F2\u6700\u5B8C\u6574\u7684\u8BBE\u5907\u8BBE\u7F6E\u65B0\u53E3\u4EE4\u5E76\u540C\u6B65\u3002\u672A\u4FDD\u7559\u5728\u672C\u5730\u7684\u4E91\u7AEF\u8BB0\u5F55\u5C06\u65E0\u6CD5\u6062\u590D\u3002";
+    return "\u4EC5\u5728\u786E\u8BA4\u5FD8\u8BB0\u540C\u6B65\u53E3\u4EE4\u540E\u91CD\u7F6E\uFF1A\u5148\u65AD\u5F00\u6240\u6709\u8BBE\u5907\uFF0C\u5728 WebDAV \u5907\u4EFD\u5E76\u79FB\u8D70\u6216\u5220\u9664\u6574\u4E2A " + davBase(c.url) + " \u76EE\u5F55\u3002\u4E0D\u8981\u53EA\u5220\u5BC6\u94A5\u6587\u4EF6\uFF0C\u4E5F\u4E0D\u8981\u5220\u9664\u4E0A\u7EA7\u76EE\u5F55\u3002\u518D\u4ECE\u672C\u5730\u5386\u53F2\u6700\u5B8C\u6574\u7684\u8BBE\u5907\u8BBE\u7F6E\u65B0\u53E3\u4EE4\u5E76\u540C\u6B65\u3002\u672A\u4FDD\u7559\u5728\u672C\u5730\u7684\u4E91\u7AEF\u8BB0\u5F55\u5C06\u65E0\u6CD5\u6062\u590D\u3002";
   }
   async function openVault(c, pass, bytes) {
     try {
       return await unlock(pass, bytes);
     } catch {
-      throw Error("\u89E3\u5BC6\u5931\u8D25\uFF1A\u540C\u6B65\u53E3\u4EE4\u4E0E\u4E91\u7AEF\u4E0D\u5339\u914D\uFF0C\u6216\u5BC6\u94A5\u6587\u4EF6\u5DF2\u635F\u574F\u3002\u8BF7\u4F7F\u7528\u9996\u6B21\u521B\u5EFA\u65F6\u7684\u53E3\u4EE4\uFF0C\u65E7\u5E93\u6CA1\u6709\u88AB\u8986\u76D6\u3002" + resetGuide(c));
+      throw Error("\u89E3\u5BC6\u5931\u8D25\uFF1A\u540C\u6B65\u53E3\u4EE4\u4E0E\u4E91\u7AEF\u4E0D\u5339\u914D\uFF0C\u6216\u5BC6\u94A5\u6587\u4EF6\u5DF2\u635F\u574F\u3002\u8BF7\u4F7F\u7528\u9996\u6B21\u521B\u5EFA\u65F6\u7684\u53E3\u4EE4\uFF0C\u4E91\u7AEF\u6570\u636E\u672A\u88AB\u8986\u76D6\u3002" + resetGuide(c));
     }
-  }
-  async function migrate() {
-    const c = await connection();
-    if (c.folder !== LEGACY) throw Error("\u5F53\u524D\u5DF2\u4F7F\u7528 readye/");
-    const header = await dav(c, "GET", VAULT);
-    if (header.code !== 404) {
-      const source = await dav(c, "GET", DAILY);
-      if (!source.bytes) throw Error("\u8BF7\u5148\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u4EE5\u521D\u59CB\u5316 visits.enc\uFF0C\u518D\u8FC1\u79FB\u76EE\u5F55\u3002");
-      await unpack(await dataKey(c.raw), DAILY, source.bytes);
-      const dest = davBase(c.url);
-      for (const f of [VAULT, DAILY]) {
-        if ((await dav({ ...c, folder: CURRENT }, "GET", f)).code !== 404) throw Error("\u76EE\u6807 readye/ \u5DF2\u6709\u6570\u636E\uFF0C\u5DF2\u505C\u6B62\u8FC1\u79FB\u3002\u8BF7\u5148\u5907\u4EFD\u5E76\u6838\u5BF9\u4E24\u4E2A\u76EE\u5F55\u3002");
-      }
-      const moved = await dav(c, "MOVE", "", void 0, { Destination: dest, Overwrite: "F" });
-      if (moved.code !== 201) throw Error("\u76EE\u5F55\u79FB\u52A8\u672A\u786E\u8BA4\uFF0C\u8BF7\u68C0\u67E5 WebDAV \u4E0A\u662F\u5426\u5DF2\u5B58\u5728 readye/\u3002\u4E0D\u8981\u5220\u9664\u4EFB\u4F55\u4E00\u4EFD\u3002");
-    }
-    c.folder = CURRENT;
-    const daily = await dav(c, "GET", DAILY);
-    if (!daily.bytes) throw Error("\u672A\u627E\u5230 readye/visits.enc\uFF0C\u8BF7\u68C0\u67E5\u4E91\u7AEF\u76EE\u5F55");
-    await unpack(await dataKey(c.raw), DAILY, daily.bytes);
-    await db.set({ secret: await sealLocal(c), cursor: null });
   }
   async function configure(cfg) {
     if (!cfg) {
@@ -1350,24 +1325,13 @@ SOFTWARE.
       return;
     }
     const { url, user, password, pass, minutes } = cfg;
-    const c = { url, user, password, folder: CURRENT };
-    if (nutstore(c) && /\/(readye|ReadDye-v2)\/*$/i.test(new URL(url).pathname)) {
-      c.url = url.replace(/(readye|ReadDye-v2)\/*$/i, "");
-    }
+    const c = { url, user, password };
     davBase(url);
     if (!pass) throw Error("\u8BF7\u586B\u5199\u540C\u6B65\u53E3\u4EE4");
     if (pass === password) throw Error("\u540C\u6B65\u53E3\u4EE4\u4E0D\u80FD\u4E0E\u7F51\u76D8\u5BC6\u7801\u76F8\u540C");
     let header = await dav(c, "GET", VAULT);
     if (header.code === 404) {
       if (!header.missingFolder && (await dav(c, "GET", DAILY)).code !== 404) throw Error("\u4E91\u7AEF\u7F3A\u5C11\u5BC6\u94A5\u6587\u4EF6\uFF0C\u5DF2\u505C\u6B62\u521D\u59CB\u5316\u3002" + resetGuide(c));
-      const old = { ...c, folder: LEGACY };
-      const legacy = await dav(old, "GET", VAULT);
-      if (legacy.code !== 404) {
-        header = legacy;
-        c.folder = LEGACY;
-      } else if (!legacy.missingFolder && (await dav(old, "GET", DAILY)).code !== 404) throw Error("\u65E7\u5E93\u7F3A\u5C11\u5BC6\u94A5\u6587\u4EF6\u3002" + resetGuide(old));
-    }
-    if (header.code === 404) {
       await dav(c, "MKCOL");
       await probe(c);
       const fresh = await initialize(pass);
@@ -1436,7 +1400,6 @@ SOFTWARE.
       const cond = !attempt && !local.length && cursor?.tag ? { "If-None-Match": cursor.tag } : {};
       const r = await dav(c, "GET", DAILY, void 0, cond);
       if (r.code === 304 && cond["If-None-Match"] || !local.length && r.tag && cursor?.tag === r.tag) return "\u65E0\u53D8\u5316 \xB7 \u4E0A\u4F20 0 \u6761 \xB7 \u4E0B\u8F7D 0 \u6761";
-      if (r.code === 404 && c.folder === LEGACY) throw Error("\u65E7\u76EE\u5F55\u4E0D\u5B58\u5728\uFF0C\u82E5\u5176\u4ED6\u8BBE\u5907\u5DF2\u8FC1\u79FB\uFF0C\u8BF7\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u4EE5\u52A0\u5165 readye/");
       if (r.code === 404) throw Error("\u7F3A\u5C11\u65B0\u7248\u5386\u53F2\u5E93\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u9875\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u4EE5\u521D\u59CB\u5316 visits.enc\u3002\u65E7\u6587\u4EF6\u4E0D\u4F1A\u88AB\u8986\u76D6\u3002");
       if (!r.tag) throw Error("\u5171\u4EAB\u6587\u4EF6\u4E22\u5931\u6216\u7F3A\u5C11\u5F3A ETag\uFF0C\u5DF2\u505C\u6B62\u5199\u5165");
       let daily;
@@ -1488,7 +1451,7 @@ SOFTWARE.
   }
   async function syncPolicy(guard = (fn) => fn()) {
     const c = await connection(), key2 = await dataKey(c.raw);
-    const name = c.folder === LEGACY ? "policy-v3.enc" : "policy.enc";
+    const name = "policy.enc";
     for (let attempt = 0; attempt < 5; attempt++) {
       const { shared, secret, cfg, policyEdit } = await db.get(["shared", "secret", "cfg", "policyEdit"]);
       if (!cfg) return;
@@ -1499,17 +1462,7 @@ SOFTWARE.
       if (r.code === 304 && conditional) return;
       if (r.code === 304) throw Error("\u914D\u7F6E\u8BF7\u6C42\u6CA1\u6709\u8FD4\u56DE\u6570\u636E\uFF0C\u8BF7\u91CD\u8BD5");
       if (r.code !== 404 && !r.tag) throw Error("\u7B56\u7565\u6587\u4EF6\u7F3A\u5C11\u5F3A ETag\uFF0C\u672A\u8986\u76D6\u4E91\u7AEF\u914D\u7F6E");
-      let data = r.code === 404 ? null : await unpack(key2, name, r.bytes);
-      if (!data && r.code === 404 && !base) {
-        for (const old of ["policy-v3.enc", "sites.enc"]) {
-          if (old === name) continue;
-          const res = await dav(c, "GET", old);
-          if (res.code === 404) continue;
-          const raw = await unpack(key2, old, res.bytes);
-          data = old === "sites.enc" ? { fallback: "deny", rules: raw } : raw;
-          break;
-        }
-      }
+      const data = r.code === 404 ? null : await unpack(key2, name, r.bytes);
       const remote = data == null && r.code === 404 ? null : settings(data, local.minutes);
       const next = reconcile(base, local, remote);
       let tag = r.tag;
@@ -1786,15 +1739,8 @@ SOFTWARE.
       });
       async function showFolder() {
         const info = await request("info").catch(() => null);
-        $("folder").textContent = info ? "\u4E91\u7AEF\u76EE\u5F55 \xB7 " + davBase(info.url, info.folder) : "\u5C06\u4F7F\u7528 readye/\uFF0C\u5DF2\u6709\u65E7\u5E93\u4F1A\u81EA\u52A8\u8BC6\u522B\u3002";
-        $("migrate").hidden = info?.folder !== "ReadDye-v2";
+        $("folder").textContent = info ? "\u4E91\u7AEF\u76EE\u5F55 \xB7 " + davBase(info.url) : "\u4E91\u7AEF\u76EE\u5F55\u4E3A\u6240\u586B\u7236\u76EE\u5F55\u4E0B\u7684 readye/\u3002";
       }
-      $("migrate").onclick = action(async () => {
-        if (!confirm("\u8BF7\u5148\u5907\u4EFD\u3001\u505C\u7528\u5176\u4ED6\u7AEF\u540C\u6B65\uFF0C\u5E76\u786E\u8BA4\u76EE\u6807 readye/ \u4E0D\u5B58\u5728\u3002\u5C06\u628A ReadDye-v2/ \u6574\u4E2A\u6539\u540D\u4E3A readye/\uFF0C\u5176\u4ED6\u7AEF\u9700\u8981\u5347\u7EA7\u540E\u91CD\u65B0\u8FDE\u63A5\u3002\u7EE7\u7EED\u5417\uFF1F")) return;
-        await request("migrate");
-        await showFolder();
-        toast("\u5DF2\u5207\u6362\u5230 readye/");
-      });
       await showFolder();
       $("dav").onsubmit = action(async () => {
         $("failure").textContent = "";
@@ -1928,8 +1874,8 @@ SOFTWARE.
     refresh2().catch(clear);
   }
   var paintPage = startReadyeMarker;
-  var markup = '<main><header><img src="data:image/png;base64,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"><strong>\u9605\u67D3 <small>readye</small></strong><span class="spacer"></span><small>\u811A\u672C\u7248 0.6.2</small></header>\n<h1>\u5DF2\u8BFB\u6807\u8BB0</h1><p>\u5148\u8BBE\u5B9A\u9ED8\u8BA4\u884C\u4E3A\uFF0C\u518D\u4E3A\u7F51\u7AD9\u6216\u8DEF\u5F84\u6DFB\u52A0\u4F8B\u5916\u3002</p>\n<section><h2>\u9ED8\u8BA4\u7B56\u7565</h2>\n<div class="grid" id="choices"><button id="deny" aria-pressed="true">\u767D\u540D\u5355 \xB7 \u9ED8\u8BA4\u6392\u9664</button><button id="allow" aria-pressed="false">\u9ED1\u540D\u5355 \xB7 \u9ED8\u8BA4\u5141\u8BB8</button></div>\n<p id="explain"></p><div role="status" id="result"></div><p>\u4EC5\u5BF9\u5DF2\u6388\u6743\u7ED9\u811A\u672C\u7BA1\u7406\u5668\u7684 HTTPS \u9875\u9762\u751F\u6548\u3002\u65E2\u6709\u89C4\u5219\u7EE7\u7EED\u751F\u6548\u3002</p></section>\n<section><div class="bar"><h2>\u81EA\u5B9A\u4E49\u89C4\u5219</h2><button id="new">\uFF0B \u65B0\u589E\u89C4\u5219</button></div>\n<div id="grantBox" hidden><p id="grantText"></p><button id="grant" class="soft">\u6388\u6743\u7F3A\u5C11\u7684\u7F51\u7AD9</button></div><div id="sites"></div>\n<form id="edit" hidden>\n<div class="grid"><label>\u57DF\u540D\u6216\u7F51\u5740<input id="site" placeholder="*.example.com" required></label>\n<label>\u76EE\u6807\u8DEF\u5F84 \xB7 * \u5339\u914D\u4EFB\u610F\u5B57\u7B26<input id="path" placeholder="/t/*" value="/*" maxlength="2048" required></label></div>\n<label>\u884C\u4E3A<select id="behavior"><option value="allow">\u5141\u8BB8 \xB7 \u8BB0\u5F55\u8BBF\u95EE\u5E76\u663E\u793A\u6807\u8BB0</option><option value="record">\u4EC5\u8BB0\u5F55 \xB7 \u9875\u9762\u4E0D\u663E\u793A\u6807\u8BB0</option><option value="deny">\u6392\u9664 \xB7 \u4E0D\u8BB0\u5F55\u4E5F\u4E0D\u663E\u793A</option></select></label>\n<div id="styling"><label>\u4EC5\u6807\u8BB0\u5339\u914D\u7684\u94FE\u63A5 \xB7 \u53EF\u9009 CSS \u9009\u62E9\u5668<input id="selector" placeholder=".item_title a"></label>\n<div class="bar" id="modes"></div>\n<div class="bar sample"><span>\u672A\u8BFB\u94FE\u63A5</span><span id="example">\u5DF2\u8BFB\u94FE\u63A5</span><span class="spacer"></span><button type="button" class="soft" id="resetColor" hidden>\u6062\u590D\u9ED8\u8BA4\u8272</button><input type="color" title="\u6807\u8BB0\u989C\u8272" id="color"><input type="range" title="\u4E0D\u900F\u660E\u5EA6" id="opacity" min="15" max="90"></div></div>\n<div class="bar"><span class="spacer"></span><button type="button" class="soft" id="cancel">\u53D6\u6D88</button><button>\u4FDD\u5B58\u89C4\u5219</button></div>\n</form></section>\n<section><div class="bar"><h2>WebDAV \xB7 \u7AEF\u5230\u7AEF\u52A0\u5BC6</h2><span id="state"></span></div>\n<p>\u5404\u8BBE\u5907\u4F7F\u7528\u540C\u4E00\u76EE\u5F55\u3002\u81EA\u52A8\u5408\u5E76\u5DF2\u8BFB\u548C\u53D6\u6D88\u5DF2\u8BFB\u8BB0\u5F55\u3002\u9ED8\u8BA4\u6A21\u5F0F\u3001\u5168\u90E8\u89C4\u5219\u3001\u6837\u5F0F\u548C\u68C0\u67E5\u9891\u7387\u4F1A\u81EA\u52A8\u52A0\u5BC6\u540C\u6B65\uFF0C\u5305\u62EC\u5220\u9664\u64CD\u4F5C\u3002\u9996\u6B21\u8FDE\u63A5\u4EE5\u5DF2\u6709\u4E91\u7AEF\u914D\u7F6E\u4E3A\u51C6\uFF1B\u7A7A\u5E93\u4F7F\u7528\u672C\u673A\u914D\u7F6E\u3002</p>\n<p id="folder"></p><button id="migrate" class="soft" hidden>\u8FC1\u79FB\u65E7\u76EE\u5F55</button><form id="dav">\n<label>\u670D\u52A1\u5668\u76EE\u5F55<input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/" required></label>\n<div class="grid"><label>\u8D26\u53F7<input id="user" autocomplete="off"></label><label>\u5E94\u7528\u5BC6\u7801<input type="password" id="password" autocomplete="new-password"></label></div>\n<div class="grid"><label>\u81EA\u5B9A\u4E49\u540C\u6B65\u53E3\u4EE4<input id="pass" type="password" autocomplete="new-password" placeholder="\u5EFA\u8BAE\u4F7F\u7528\u72EC\u7ACB\u957F\u53E3\u4EE4" required></label><label>\u786E\u8BA4\u540C\u6B65\u53E3\u4EE4<input id="confirm" type="password" autocomplete="new-password" required></label></div>\n<label>\u68C0\u67E5\u9891\u7387<select id="minutes"><option value="0">\u5386\u53F2\u4EC5\u624B\u52A8\uFF0C\u914D\u7F6E\u6BCF 5 \u5206\u949F\u68C0\u67E5</option><option value="1">\u6BCF\u5206\u949F</option><option value="5" selected>\u6BCF 5 \u5206\u949F</option><option value="15">\u6BCF 15 \u5206\u949F</option><option value="60">\u6BCF\u5C0F\u65F6</option></select></label>\n<p>\u5404\u7AEF\u4F7F\u7528\u540C\u4E00\u540C\u6B65\u53E3\u4EE4\u3002\u8BF7\u5355\u72EC\u4FDD\u7BA1\uFF0C\u9057\u5931\u540E\u65E0\u6CD5\u901A\u8FC7\u8D26\u53F7\u627E\u56DE\u3002\u51ED\u636E\u5BC6\u6587\u4E0E\u672C\u673A\u5BC6\u94A5\u540C\u5B58\u811A\u672C\u7BA1\u7406\u5668\u3002\u8BF7\u4F7F\u7528\u4E13\u7528\u5E94\u7528\u5BC6\u7801\u3002\u8FDE\u63A5\u4F1A\u9A8C\u8BC1\u6761\u4EF6\u5199\u5165\uFF0C\u5E76\u5728\u7A7A\u76EE\u5F55\u521D\u59CB\u5316\u5BC6\u94A5\u3002\u672C\u7248\u4ECE\u65B0\u5386\u53F2\u5E93\u5F00\u59CB\uFF0C\u4E0D\u5BFC\u5165\u65E7\u8BB0\u5F55\u3002\u5347\u7EA7\u540E\u8BF7\u7528\u539F\u53E3\u4EE4\u91CD\u65B0\u9A8C\u8BC1\u8FDE\u63A5\u3002</p>\n<div class="bar"><button type="button" id="off" class="soft">\u65AD\u5F00</button><span class="spacer"></span><button type="button" class="soft" id="sync">\u7ACB\u5373\u540C\u6B65</button><button>\u9A8C\u8BC1\u5E76\u8FDE\u63A5</button></div></form>\n<div id="policyError" role="alert"></div><div id="failure" role="alert"></div><div id="last"></div></section>\n<p>\u6309\u4F4F Option + Shift \u70B9\u51FB\u5141\u8BB8\u7684\u94FE\u63A5\uFF0C\u53EF\u5207\u6362\u5DF2\u8BFB\u4E0E\u672A\u8BFB\u3002\u5220\u9664\u89C4\u5219\u4F1A\u6062\u590D\u5176\u4ED6\u5339\u914D\u89C4\u5219\u6216\u9ED8\u8BA4\u7B56\u7565\uFF0C\u5DF2\u6709\u8BB0\u5F55\u4FDD\u7559\u3002</p>\n</main><div id="toast" hidden></div>';
-  var styles = '*{box-sizing:border-box}.app{--ink:#172e2b;--muted:#596e65;--line:#dae5df;--paper:white;--bg:#fcfdfc;--primary:#174c46;--wash:#eff7ef;accent-color:var(--primary);margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,sans-serif}\nmain{width:min(690px,94%);margin:32px auto 70px}\nheader,.bar{display:flex;align-items:center;gap:12px}header{padding-bottom:18px;border-bottom:1px solid var(--line)}header img{width:34px}strong{font-size:19px}small,p,#last{font-size:13px;color:var(--muted);font-weight:400}p{margin:6px 0 16px}.spacer,h2{flex:1}h1{font-size:27px;margin:26px 0 0}h2{font-size:17px;margin:0;overflow-wrap:anywhere}\nsection{background:var(--paper);padding:22px 24px;margin-top:18px;border-radius:18px;border:1px solid var(--line);box-shadow:0 4px 10px #172e2b04}\nbutton,input,select{font:inherit;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:inherit;padding:8px 12px;min-width:0}button{cursor:pointer;background:var(--button,#174c46);color:var(--buttonText,white);border:0;white-space:nowrap;font-weight:550;font-size:13px}button:hover{filter:brightness(.93)}button:disabled{opacity:.55;cursor:default}.soft{background:var(--wash);color:var(--primary)}\nlabel{display:block;font-size:13px;margin:12px 0 0}label input,select{display:block;width:100%;margin-top:5px;font-size:14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}\n#sites>div,#edit{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}#sites div div{flex:1;overflow-wrap:anywhere}#sites small{display:block}.sample{background:var(--bg);padding:18px;margin:14px 0;border-radius:10px}\ninput[type=color]{width:44px;height:34px;padding:3px}#modes{margin-top:18px;gap:6px}#modes button{flex:1}\n#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);width:max-content;max-width:95%;background:#172e2b;color:white;padding:10px 18px;border-radius:10px;overflow-wrap:anywhere}\n#state{font-size:12px;color:var(--primary);background:var(--wash);border-radius:20px;padding:3px 10px}\n#last:not(:empty){margin-top:12px;overflow-wrap:anywhere}.popup{width:310px;background:var(--paper);padding:16px}.popup header{padding-bottom:12px}.popup h2{margin-top:14px}.popup #toggle{width:100%;padding:10px}.popup .bar{margin-top:12px;justify-content:space-between}.popup #last{margin:0;font-size:12px}.popup #toast{font-size:12px}\n@media(prefers-color-scheme:dark){.app{--ink:#f3f5ed;--muted:#b6bdb2;--line:#41473f;--paper:#242726;--bg:#191b1a;--primary:#cde6cd;--wash:#23413a;--button:#cde6cd;--buttonText:#121e1b;color-scheme:dark}}\n\n#choices{margin:14px 0}#choices button{padding:13px;border:1px solid transparent}\n#choices [aria-pressed=false]{background:var(--bg);color:var(--ink);border-color:var(--line)}\n#choices+p{color:var(--primary);margin-bottom:0}\n#choices+p+p{margin-bottom:0}\n#sites [data-action]{font-size:12px;border-radius:8px;padding:3px 8px;background:var(--wash);color:var(--primary)}\n#sites [data-action=deny]{color:#b32939;background:#ffe9ea}\n#sites [data-action=record]{color:#7a5201;background:#fff1c9}\n#note{overflow-wrap:anywhere;white-space:pre-line}\n#siteToggle{width:100%;margin-top:8px}\n#result:not(:empty){font-size:13px;font-weight:550;margin:7px 0;color:var(--primary)}\n#failure:not(:empty){padding:14px;background:#fff0e9;color:#932f12;border-radius:10px;margin-top:14px}\n#failure,#folder{overflow-wrap:anywhere}\n@media(max-width:540px){\n  main{width:94%;margin:14px auto 40px}\n  section{padding:16px 12px}\n  .grid:not(#choices){grid-template-columns:1fr;gap:0}\n  .bar{gap:6px;flex-wrap:wrap}\n  #choices{gap:6px}\n  #choices button,#modes button{padding:10px 6px}\n  label input,select{font-size:16px}\n  #sites div div{min-width:115px}\n  #summary{font-size:13px}\n}\n\n:focus-visible{outline:2px solid #4d9987;outline-offset:3px}\n#choices [aria-pressed=true]{box-shadow:inset 0 -3px #4d9987}\n#resetColor{font-size:12px;padding:5px 9px}\n#resetColor[hidden]{display:none}\n\n#choices [aria-pressed=true]{background:var(--paper);color:var(--primary);border-color:#4d9987;box-shadow:inset 0 0 0 1px #4d9987}\n#choices [aria-pressed=true]::before{content:"\u2713 ";color:var(--primary)}\n .app{min-height:100vh;display:flow-root} [hidden]{display:none!important}';
+  var markup = '<main><header><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAGY0lEQVR4Ad3BYWxcBQHA8f9779677q7co7wtbOf5DqzLGZa52GeIzC8FTErCiPEycJLKgo12CWgi41x6LGLJdiXeRvwACdaM6ZhOE3JEUeIMxqFkibLbsjVD6hxdz/Pm0l7gHb13vfd6PW+2C83yrtdu7a34+/FxJzCPdC4dArqBLqADCNAcBeAkcBQ4bASNLHUIuEjn0gFgAOjxyT6v2qLil/0okkIz2BWbolPEnDSxHKsMHAD6jKBR4CoCV0nn0huAX/tkX3soEKJVaeVGmrAnyBayWI51HviyETTOMofEHOlcegPwJ82nhdrb2vF6vNxoiqSgrdJwpp1bSk7pwd6dva8P7h8cY5bErHQuHQCOaT4tFFbDCILASiEIAje33Iw9bftLTqmrd2fvTwf3D5apEfnIgE/2tesBnZVKD+j4ZF87MMAskZp0Lh0CekKBEIIgsFIJgkAoEKKmJ51Lh6jxMKPbJ/u8rUorTTF1CSp5mDb5H6EFJA08QRA8zKdVacUn+7yWY3UDz4rM6FJbVJbddBFKf4XyEEzlYLoI00Wo5MH+B5TegqmLNKK2qNR0UeNhRodf9rOsposwmYaqTV3VKSifhWoF5BD1+GU/NR3UeJgRUCSF5TMNk6egalPP0Mgl+l56gxPncnRuup3+b8WI6O24USSFmgA1Is3gZKE6ST3D2TzbBl7hxLkclx07PUI03seHlkUjIs0wdYl6hrN5os/8knzBYq68aXJ86DSNiDTDtImbfMFiezJFvmDhxiuLNCJyg+QLFtFnfsWFSx/gJhJazeY7PkkjIs0geJjLdip880e/YTg7jhst4ONI31YU2UsjIs0gtnGF7VR4ZN+rHH/nX7jRAj5S399GUFNBVGlEpBk8a7niicHfc+z0CG4UWeJnsa8QCWngWQOCh0ZEmsFzK0hr6HvpDV75yzu4UWSJQ09G+fz6IAgKKOtZCA8LYDsOx4fOUHZsNm/cxE0+H4u1L3Wag384RT0vPHY/nZtuA8ED3g0gtLAQHhrIjY8RjX+PCxdzXBZcvYYj/XuJ6GEW6uDvXmPfkZ9Tz8A3vsQDX4iA1AbKHSCuYqFEGkgcOsiFizmuyI2PEY3HGM6MshCvvfVn+l58nnriX3+IR7d8FVZ9EVoMEFexGCINDJ3/J1fLmybReIzhzCjzOXYyzWPP/ZB6Hr3/Ab7zUA/IOoiruBYiDWxs/zRu8qZJNB5jODOKmxPv/p1H9jyN7Ti42Xr3vQzseJzrJdLAk1/rRlNV3ORNk2g8xnBmlLmGM6Ns3/M0tuPgprPD4Llvf5elINLAbeuCpBJJNFXFTd40icZjDGdGuezCxRzReIy8aeJm88bPcmh3P4ossxREFiCih0klkmiqipu8aRKNxzg+dIbte35A3jRxE9HD/GTXbhRZZqmILFBED5NKJNFUFTd50yQajzGcGcVNRA+TSiTRVJWlJLIIET1MKpFEU1UWQ1NVBnc9haaqLDWRRYroYVKJJJqqshCaqpJKJInoYZaDyDWI6GFSiSSaqjIfRZZ54YldRPQwy0XkGkX0MKlEEk1VcaPIMod299PZYbCcPFyHiB4mlUgSjcfImyZzPbvjcTo7DK5499K/efntNzFLFo2sDbTRc9c9rAu00YiH6xTRw6QSSfpefJ7jQ2fQVJX+nl623n0vV2TeH+ep3/4Cp1JhITLvj/Pe+H/48bYdyJLEfDwsgYgeJpVIUs/fRs/hVCosxnjxQ05l3+PO8HrmI/IxJzKjYFdslsud4fXIksRirPbfxOdCn8KNXbGpKVDjYcbJolPsDHgDLAe9bTV7tzzMy2+/iVmyaGRtoI2eu+5BliTcFJ0iNSep8TDjqDlpdq5rXcdy+cytn2DvlodZCuakSc1RakRmHLYcqzxhT7DSTdgTWI5VBg5TI1JjBI0scCBbyFKtVlmpqtUq2UKWmgNG0MhSI/KRPsuxzmcKGVaqTCGD5VjngT5mScwa3D9Y7t3Z+8eSU3rQnrb9qldFEARWgmq1SqaQIW/lx4D7jKCRZZbEHIP7B8d6d/a+XnJKXYVy4ZYWTwuKpHAjTdgTjHwwQqFcOA/cZwSNs8wh4CKdSweAAaDHJ/u8aouKX/ajSArNYFdsik4Rc9LEcqwycADoM4JGgasIzCOdS4eAbqAL6AACNEcBOAkcBQ4bQSPL/6v/AmfRQdLpIhnWAAAAAElFTkSuQmCC"><strong>\u9605\u67D3 <small>readye</small></strong><span class="spacer"></span><small>\u811A\u672C\u7248 0.6.4</small></header>\n<h1>\u5DF2\u8BFB\u6807\u8BB0</h1><p>\u5148\u8BBE\u5B9A\u9ED8\u8BA4\u884C\u4E3A\uFF0C\u518D\u4E3A\u7F51\u7AD9\u6216\u8DEF\u5F84\u6DFB\u52A0\u4F8B\u5916\u3002</p>\n<section><h2>\u9ED8\u8BA4\u7B56\u7565</h2>\n<div class="grid" id="choices"><button id="deny" aria-pressed="true">\u767D\u540D\u5355 \xB7 \u9ED8\u8BA4\u6392\u9664</button><button id="allow" aria-pressed="false">\u9ED1\u540D\u5355 \xB7 \u9ED8\u8BA4\u5141\u8BB8</button></div>\n<p id="explain"></p><div role="status" id="result"></div><p>\u4EC5\u5BF9\u5DF2\u6388\u6743\u7ED9\u811A\u672C\u7BA1\u7406\u5668\u7684 HTTPS \u9875\u9762\u751F\u6548\u3002\u65E2\u6709\u89C4\u5219\u7EE7\u7EED\u751F\u6548\u3002</p></section>\n<section><div class="bar"><h2>\u81EA\u5B9A\u4E49\u89C4\u5219</h2><button id="new">\uFF0B \u65B0\u589E\u89C4\u5219</button></div>\n<div id="grantBox" hidden><p id="grantText"></p><button id="grant" class="soft">\u6388\u6743\u7F3A\u5C11\u7684\u7F51\u7AD9</button></div><div id="sites"></div>\n<form id="edit" hidden>\n<div class="grid"><label>\u57DF\u540D\u6216\u7F51\u5740<input id="site" placeholder="*.example.com" required></label>\n<label>\u76EE\u6807\u8DEF\u5F84 \xB7 * \u5339\u914D\u4EFB\u610F\u5B57\u7B26<input id="path" placeholder="/t/*" value="/*" maxlength="2048" required></label></div>\n<label>\u884C\u4E3A<select id="behavior"><option value="allow">\u5141\u8BB8 \xB7 \u8BB0\u5F55\u8BBF\u95EE\u5E76\u663E\u793A\u6807\u8BB0</option><option value="record">\u4EC5\u8BB0\u5F55 \xB7 \u9875\u9762\u4E0D\u663E\u793A\u6807\u8BB0</option><option value="deny">\u6392\u9664 \xB7 \u4E0D\u8BB0\u5F55\u4E5F\u4E0D\u663E\u793A</option></select></label>\n<div id="styling"><label>\u4EC5\u6807\u8BB0\u5339\u914D\u7684\u94FE\u63A5 \xB7 \u53EF\u9009 CSS \u9009\u62E9\u5668<input id="selector" placeholder=".item_title a"></label>\n<div class="bar" id="modes"></div>\n<div class="bar sample"><span>\u672A\u8BFB\u94FE\u63A5</span><span id="example">\u5DF2\u8BFB\u94FE\u63A5</span><span class="spacer"></span><button type="button" class="soft" id="resetColor" hidden>\u6062\u590D\u9ED8\u8BA4\u8272</button><input type="color" title="\u6807\u8BB0\u989C\u8272" id="color"><input type="range" title="\u4E0D\u900F\u660E\u5EA6" id="opacity" min="15" max="90"></div></div>\n<div class="bar"><span class="spacer"></span><button type="button" class="soft" id="cancel">\u53D6\u6D88</button><button>\u4FDD\u5B58\u89C4\u5219</button></div>\n</form></section>\n<section><div class="bar"><h2>WebDAV \xB7 \u7AEF\u5230\u7AEF\u52A0\u5BC6</h2><span id="state"></span></div>\n<p>\u5404\u8BBE\u5907\u4F7F\u7528\u540C\u4E00\u76EE\u5F55\u3002\u81EA\u52A8\u5408\u5E76\u5DF2\u8BFB\u548C\u53D6\u6D88\u5DF2\u8BFB\u8BB0\u5F55\u3002\u9ED8\u8BA4\u6A21\u5F0F\u3001\u5168\u90E8\u89C4\u5219\u3001\u6837\u5F0F\u548C\u68C0\u67E5\u9891\u7387\u4F1A\u81EA\u52A8\u52A0\u5BC6\u540C\u6B65\uFF0C\u5305\u62EC\u5220\u9664\u64CD\u4F5C\u3002\u9996\u6B21\u8FDE\u63A5\u4EE5\u5DF2\u6709\u4E91\u7AEF\u914D\u7F6E\u4E3A\u51C6\uFF1B\u7A7A\u5E93\u4F7F\u7528\u672C\u673A\u914D\u7F6E\u3002</p>\n<p id="folder"></p><form id="dav">\n<label>\u670D\u52A1\u5668\u76EE\u5F55<input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/" required></label>\n<div class="grid"><label>\u8D26\u53F7<input id="user" autocomplete="off"></label><label>\u5E94\u7528\u5BC6\u7801<input type="password" id="password" autocomplete="new-password"></label></div>\n<div class="grid"><label>\u81EA\u5B9A\u4E49\u540C\u6B65\u53E3\u4EE4<input id="pass" type="password" autocomplete="new-password" placeholder="\u5EFA\u8BAE\u4F7F\u7528\u72EC\u7ACB\u957F\u53E3\u4EE4" required></label><label>\u786E\u8BA4\u540C\u6B65\u53E3\u4EE4<input id="confirm" type="password" autocomplete="new-password" required></label></div>\n<label>\u68C0\u67E5\u9891\u7387<select id="minutes"><option value="0">\u5386\u53F2\u4EC5\u624B\u52A8\uFF0C\u914D\u7F6E\u6BCF 5 \u5206\u949F\u68C0\u67E5</option><option value="1">\u6BCF\u5206\u949F</option><option value="5" selected>\u6BCF 5 \u5206\u949F</option><option value="15">\u6BCF 15 \u5206\u949F</option><option value="60">\u6BCF\u5C0F\u65F6</option></select></label>\n<p>\u5404\u7AEF\u4F7F\u7528\u540C\u4E00\u540C\u6B65\u53E3\u4EE4\u3002\u8BF7\u5355\u72EC\u4FDD\u7BA1\uFF0C\u9057\u5931\u540E\u65E0\u6CD5\u901A\u8FC7\u8D26\u53F7\u627E\u56DE\u3002\u51ED\u636E\u5BC6\u6587\u4E0E\u672C\u673A\u5BC6\u94A5\u540C\u5B58\u811A\u672C\u7BA1\u7406\u5668\u3002\u8BF7\u4F7F\u7528\u4E13\u7528\u5E94\u7528\u5BC6\u7801\u3002\u8FDE\u63A5\u4F1A\u9A8C\u8BC1\u6761\u4EF6\u5199\u5165\uFF0C\u5E76\u5728\u7A7A\u76EE\u5F55\u521D\u59CB\u5316\u5BC6\u94A5\u3002\u6240\u6709\u8BBE\u5907\u8BF7\u586B\u5199\u540C\u4E00\u7236\u76EE\u5F55\u3002</p>\n<div class="bar"><button type="button" id="off" class="soft">\u65AD\u5F00</button><span class="spacer"></span><button type="button" class="soft" id="sync">\u7ACB\u5373\u540C\u6B65</button><button>\u9A8C\u8BC1\u5E76\u8FDE\u63A5</button></div></form>\n<div id="policyError" role="alert"></div><div id="failure" role="alert"></div><div id="last"></div></section>\n<p>\u6309\u4F4F Option + Shift \u70B9\u51FB\u5141\u8BB8\u7684\u94FE\u63A5\uFF0C\u53EF\u5207\u6362\u5DF2\u8BFB\u4E0E\u672A\u8BFB\u3002\u5220\u9664\u89C4\u5219\u4F1A\u6062\u590D\u5176\u4ED6\u5339\u914D\u89C4\u5219\u6216\u9ED8\u8BA4\u7B56\u7565\uFF0C\u5DF2\u6709\u8BB0\u5F55\u4FDD\u7559\u3002</p>\n</main><div id="toast" hidden></div>';
+  var styles = '*{box-sizing:border-box}.app{--ink:#172e2b;--muted:#596e65;--line:#dae5df;--paper:white;--bg:#fcfdfc;--primary:#174c46;--wash:#eff7ef;accent-color:var(--primary);margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,sans-serif}\nmain{width:min(690px,94%);margin:32px auto 70px}\nheader,.bar{display:flex;align-items:center;gap:12px}header{padding-bottom:18px;border-bottom:1px solid var(--line)}header img{width:34px}strong{font-size:19px}small,p,#last{font-size:13px;color:var(--muted);font-weight:400}p{margin:6px 0 16px}.spacer,h2{flex:1}h1{font-size:27px;margin:26px 0 0}h2{font-size:17px;margin:0;overflow-wrap:anywhere}\nsection{background:var(--paper);padding:22px 24px;margin-top:18px;border-radius:18px;border:1px solid var(--line);box-shadow:0 4px 10px #172e2b04}\nbutton,input,select{font:inherit;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:inherit;padding:8px 12px;min-width:0}button{cursor:pointer;background:var(--button,#174c46);color:var(--buttonText,white);border:0;white-space:nowrap;font-weight:550;font-size:13px}button:hover{filter:brightness(.93)}button:disabled{opacity:.55;cursor:default}.soft{background:var(--wash);color:var(--primary)}\nlabel{display:block;font-size:13px;margin:12px 0 0}label input,select{display:block;width:100%;margin-top:5px;font-size:14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}\n#sites>div,#edit{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}#sites div div{flex:1;overflow-wrap:anywhere}#sites small{display:block}.sample{background:var(--bg);padding:18px;margin:14px 0;border-radius:10px}\ninput[type=color]{width:44px;height:34px;padding:3px}#modes{margin-top:18px;gap:6px}#modes button{flex:1}\n#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);width:max-content;max-width:95%;background:#172e2b;color:white;padding:10px 18px;border-radius:10px;overflow-wrap:anywhere}\n#state{font-size:12px;color:var(--primary);background:var(--wash);border-radius:20px;padding:3px 10px}\n#last:not(:empty){margin-top:12px;overflow-wrap:anywhere}.popup{width:310px;background:var(--paper);padding:16px}.popup header{padding-bottom:12px}.popup h2{margin-top:14px}.popup #toggle{width:100%;padding:10px}.popup .bar{margin-top:12px;justify-content:space-between}.popup #last{margin:0;font-size:12px}.popup #toast{font-size:12px}\n@media(prefers-color-scheme:dark){.app{--ink:#f3f5ed;--muted:#b6bdb2;--line:#41473f;--paper:#242726;--bg:#191b1a;--primary:#cde6cd;--wash:#23413a;--button:#cde6cd;--buttonText:#121e1b;color-scheme:dark}}\n\n#choices{margin:14px 0}#choices button{padding:13px;border:1px solid transparent}\n#choices [aria-pressed=false]{background:var(--bg);color:var(--ink);border-color:var(--line)}\n#choices+p{color:var(--primary);margin-bottom:0}\n#choices+p+p{margin-bottom:0}\n#sites [data-action]{font-size:12px;border-radius:8px;padding:3px 8px;background:var(--wash);color:var(--primary)}\n#sites [data-action=deny]{color:#b32939;background:#ffe9ea}\n#sites [data-action=record]{color:#7a5201;background:#fff1c9}\n#note{overflow-wrap:anywhere;white-space:pre-line}\n#siteToggle{width:100%;margin-top:8px}\n#result:not(:empty){font-size:13px;font-weight:550;margin:7px 0;color:var(--primary)}\n#failure:not(:empty){padding:14px;background:#fff0e9;color:#932f12;border-radius:10px;margin-top:14px}\n#failure,#folder{overflow-wrap:anywhere}\n@media(max-width:540px){\n  main{width:94%;margin:14px auto 40px}\n  section{padding:16px 12px}\n  .grid:not(#choices){grid-template-columns:1fr;gap:0}\n  .bar{gap:6px;flex-wrap:wrap}\n  #choices{gap:6px}\n  #choices button,#modes button{padding:10px 6px}\n  label input,select{font-size:16px}\n  #sites div div{min-width:115px}\n  #summary{font-size:13px}\n}\n\n:focus-visible{outline:2px solid #4d9987;outline-offset:3px}\n#choices [aria-pressed=true]{box-shadow:inset 0 -3px #4d9987}\n#resetColor{font-size:12px;padding:5px 9px}\n#resetColor[hidden]{display:none}\n\n#choices [aria-pressed=true]{background:var(--paper);color:var(--primary);border-color:#4d9987;box-shadow:inset 0 0 0 1px #4d9987}\n#choices [aria-pressed=true]::before{content:"\u2713 ";color:var(--primary)}\n:host{display:block;min-width:0}\n.app{display:flow-root;width:100%;min-height:100vh;min-height:100dvh;text-align:left;overflow-wrap:anywhere;-webkit-text-size-adjust:100%}\n[hidden]{display:none!important}\nmain{width:100%;max-width:1560px;margin:0 auto;padding:clamp(20px,3vw,44px) clamp(16px,4vw,64px) max(42px,env(safe-area-inset-bottom))}\nheader{gap:12px}\nmain>p{margin-bottom:0}\nsection,.grid>*,.bar>*{min-width:0}\n.grid{grid-template-columns:repeat(2,minmax(0,1fr))}\ninput:not([type=color]),select{max-width:100%}\n#sites .bar{gap:9px}\n#sites .bar>div{min-width:0}\n#sites .bar small{overflow-wrap:anywhere}\n#sites button{flex-shrink:0}\n#dav>.bar,.sample,#modes{flex-wrap:wrap}\n#result:empty{display:none}\n@media(min-width:1000px){\n main{display:grid;grid-template-columns:minmax(0,1.07fr) minmax(0,1fr);column-gap:clamp(18px,2vw,30px);grid-template-rows:auto auto auto auto auto 1fr;align-items:start}\n header,main>h1,main>p:first-of-type{grid-column:1/-1}\n main>section:nth-of-type(1){grid-area:4/1}\n main>section:nth-of-type(2){grid-area:5/1}\n main>section:nth-of-type(3){grid-area:4/2/7/3}\n main>p:last-of-type{grid-area:6/1;margin-top:14px}\n section{padding:clamp(16px,1.8vw,28px)}\n .app{font-size:15px}\n p,label,small,#last{font-size:14px}\n}\n@media(max-width:999px){\n main{padding-left:max(16px,4vw,env(safe-area-inset-left));padding-right:max(16px,4vw,env(safe-area-inset-right))}\n}\n@media(max-width:640px){\n .grid:not(#choices){grid-template-columns:minmax(0,1fr);gap:0}\n .bar{flex-wrap:wrap}\n #sites .bar>div{flex:1 0 100%}\n #sites [data-action]{margin-right:auto}\n label input,select{font-size:16px}\n}\n@media(max-width:370px){\n #choices{grid-template-columns:1fr}\n header{gap:7px}\n #dav>.bar .spacer{display:none}\n}\n';
 
   // userscript/main.js
   var settingsURL = "https://example.com/#readye";
@@ -1990,16 +1936,14 @@ SOFTWARE.
         queueSettings();
         return;
       case "info": {
-        const { url, user, folder } = await connection();
-        return { url, user, folder };
+        const { url, user } = await connection();
+        return { url, user };
       }
       case "config":
         await configure(m.cfg);
         await storage.remove("checked");
         if (m.cfg) await doSync(true, true);
         return;
-      case "migrate":
-        return migrate();
       case "interval": {
         const { cfg, secret } = await storage.get(["cfg", "secret"]);
         if (cfg && secret) {
@@ -2045,8 +1989,15 @@ SOFTWARE.
       const root = host.attachShadow({ mode: "closed" });
       root.innerHTML = "<style>" + styles + '</style><div class="app">' + markup + "</div>";
       document.title = "\u9605\u67D3 \xB7 readye";
+      const viewport = document.querySelector("meta[name=viewport]") || document.createElement("meta");
+      viewport.name = "viewport";
+      viewport.content = "width=device-width, initial-scale=1, viewport-fit=cover";
+      if (!viewport.isConnected) document.head.append(viewport);
+      document.documentElement.lang = "zh-CN";
+      for (const node of [document.documentElement, document.body, host]) {
+        node.style.cssText = "all:initial!important;display:block!important;box-sizing:border-box!important;width:100%!important;max-width:none!important;margin:0!important;padding:0!important;text-align:left!important";
+      }
       document.body.replaceChildren(host);
-      document.body.style.margin = "0";
       for (const event of ["keydown", "keyup", "input", "paste", "change"]) root.addEventListener(event, (e) => e.stopPropagation());
       await mount(root, bridge);
     } else {
