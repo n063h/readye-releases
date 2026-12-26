@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         readye · 阅染
 // @namespace    https://github.com/n063h/readye
-// @version      0.7.0
+// @version      0.7.1
 // @updateURL    https://n063h.github.io/readye-releases/downloads/readye.meta.js
 // @downloadURL  https://n063h.github.io/readye-releases/downloads/readye.user.js
 // @description  已读链接标记与加密同步。打开 https://example.com/#readye 设置。
