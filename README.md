@@ -4,7 +4,7 @@
 
 [主页](https://n063h.github.io/readye-releases/) · [使用帮助](https://n063h.github.io/readye-releases/support.html) · [隐私政策](https://n063h.github.io/readye-releases/privacy.html) · [演示列表](https://n063h.github.io/readye-releases/demo/)
 
-## Safari 脚本 0.6.4
+## Safari 脚本 0.7.0
 
 [下载 readye.user.js](https://n063h.github.io/readye-releases/downloads/readye.user.js) · [SHA-256 校验值](downloads/SHA256SUMS)
 

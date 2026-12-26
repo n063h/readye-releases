@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         readye · 阅染
 // @namespace    https://github.com/n063h/readye
-// @version      0.6.4
+// @version      0.7.0
 // @updateURL    https://n063h.github.io/readye-releases/downloads/readye.meta.js
 // @downloadURL  https://n063h.github.io/readye-releases/downloads/readye.user.js
 // @description  已读链接标记与加密同步。打开 https://example.com/#readye 设置。
@@ -43,11 +43,97 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 (() => {
-  // userscript/platform.js
+  // userscript/profile.js
   var prefix = "readye:";
-  var get = (k) => GM.getValue(prefix + k, null);
-  var set = (k, v) => GM.setValue(prefix + k, v);
-  var del = (k) => GM.deleteValue(prefix + k);
+  var main = "profile";
+  var copy = "profile-copy";
+  var fields = ["cfg", "secret", "wrappingKey", "fallback", "rules", "shared", "policyEdit"];
+  var isProfile = (k) => fields.includes(k);
+  var wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  var read = (k) => GM.getValue(prefix + k, null);
+  var bad = () => Error("Userscripts \u672C\u673A\u5B58\u50A8\u8BFB\u53D6\u5F02\u5E38\u3002\u8BF7\u91CD\u8BD5\uFF0C\u52FF\u6E05\u7A7A\u6570\u636E\u6216\u5220\u9664\u4E91\u7AEF\u5E93\u3002");
+  function decode(raw) {
+    if (typeof raw !== "string") return null;
+    try {
+      const p = JSON.parse(raw);
+      if (!p.id || !p.data || !Array.isArray(p.data.rules) || !["deny", "allow"].includes(p.data.fallback)) return null;
+      if (p.data.secret && (!Array.isArray(p.data.secret) || p.data.wrappingKey?.length !== 32 || !p.data.cfg)) return null;
+      return p;
+    } catch {
+      return null;
+    }
+  }
+  async function verified(k, value) {
+    await GM.setValue(prefix + k, value);
+    if (await read(k) !== value) throw Error("Userscripts \u672A\u80FD\u4FDD\u5B58\u8BBE\u7F6E\u3002\u8BF7\u68C0\u67E5\u811A\u672C\u6743\u9650\u53CA\u8BBE\u5907\u5B58\u50A8\u540E\u91CD\u8BD5\u3002");
+  }
+  var opened = false;
+  var known = false;
+  var chain = Promise.resolve();
+  async function readProfile() {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const raw = await read(main), primary = decode(raw);
+        if (primary) {
+          known = true;
+          opened = true;
+          return primary.data;
+        }
+        if (attempt < 2 && (!opened || known || raw != null)) {
+          await wait(attempt ? 320 : 100);
+          continue;
+        }
+        const mirror = await read(copy), backup = decode(mirror);
+        if (backup) {
+          known = true;
+          opened = true;
+          return backup.data;
+        }
+        if (raw != null || mirror != null || known) throw bad();
+        const values = await Promise.all(fields.map(read));
+        const data = Object.fromEntries(fields.map((k, i) => [k, values[i]]).filter(([, v]) => v != null));
+        if (data.secret && !data.cfg) data.cfg = { minutes: 5 };
+        if (!data.secret) delete data.cfg;
+        opened = true;
+        return data;
+      } catch (e) {
+        if (attempt === 2) throw bad();
+        await wait(150);
+      }
+    }
+  }
+  function writeProfile(patch, remove = []) {
+    const fn = async () => {
+      const prev = await readProfile();
+      const data = { rules: [], fallback: "deny", ...prev, ...patch };
+      for (const k of remove) delete data[k];
+      if (remove.includes("secret")) delete data.wrappingKey;
+      const raw = JSON.stringify({ id: crypto.randomUUID(), data });
+      if (!decode(raw)) throw bad();
+      if (remove.includes("secret")) await GM.deleteValue(prefix + copy);
+      await verified(main, raw);
+      known = true;
+      await verified(copy, raw);
+      for (const k of fields) if (await read(k) != null) await GM.deleteValue(prefix + k);
+    };
+    const task = chain.then(fn);
+    chain = task.catch(() => {
+    });
+    return task;
+  }
+  async function verifyProfile() {
+    const data = await readProfile();
+    if (!data.secret && !data.rules?.length && !data.fallback) return false;
+    const raw = await read(main);
+    if (!decode(raw) || raw !== await read(copy)) await writeProfile({});
+    return true;
+  }
+
+  // userscript/platform.js
+  var prefix2 = "readye:";
+  var get = (k) => GM.getValue(prefix2 + k, null);
+  var set = (k, v) => GM.setValue(prefix2 + k, v);
+  var del = (k) => GM.deleteValue(prefix2 + k);
   var bucket = (k) => /^r:[0-9a-f]{32}$/.test(k) ? "links:" + k.slice(2, 4) : k;
   function groups(keys) {
     const map = /* @__PURE__ */ new Map();
@@ -65,7 +151,14 @@ SOFTWARE.
     async get(keys) {
       const output = {}, defaults2 = typeof keys === "object" && !Array.isArray(keys) ? keys : {};
       const list = typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
-      await each([...groups(list)], async ([id, ks]) => {
+      if (list.some(isProfile)) {
+        const data = await readProfile();
+        for (const k of list.filter(isProfile)) {
+          if (k in data) output[k] = data[k];
+          else if (k in defaults2) output[k] = defaults2[k];
+        }
+      }
+      await each([...groups(list.filter((k) => !isProfile(k)))], async ([id, ks]) => {
         const entry = await get(id);
         for (const k of ks) {
           const v = id === k ? entry : entry?.[k];
@@ -76,7 +169,9 @@ SOFTWARE.
       return output;
     },
     async set(patch) {
-      await each([...groups(Object.keys(patch))], async ([id, ks]) => {
+      const keys = Object.keys(patch), profile = keys.filter(isProfile);
+      if (profile.length) await writeProfile(Object.fromEntries(profile.map((k) => [k, patch[k]])));
+      await each([...groups(keys.filter((k) => !isProfile(k)))], async ([id, ks]) => {
         if (!id.startsWith("links:")) return set(id, patch[id]);
         const rows = await get(id) || {};
         for (const k of ks) rows[k] = patch[k];
@@ -84,20 +179,22 @@ SOFTWARE.
       });
     },
     async remove(keys) {
-      await each(typeof keys === "string" ? [keys] : keys, del);
+      const list = typeof keys === "string" ? [keys] : keys;
+      if (list.some(isProfile)) await writeProfile({}, list.filter(isProfile));
+      await each(list.filter((k) => !isProfile(k)), del);
     },
     async getKeys() {
-      const keys = (await GM.listValues()).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length));
+      const keys = (await GM.listValues()).filter((k) => k.startsWith(prefix2)).map((k) => k.slice(prefix2.length));
       const result2 = keys.filter((k) => !k.startsWith("links:"));
       if (!(await get("cursor"))?.scope) await each(keys.filter((k) => k.startsWith("links:")), async (k) => result2.push(...Object.keys(await get(k) || {})));
       return result2;
     }
   };
   async function scriptKey(create2) {
-    let raw = await get("wrappingKey");
+    let raw = (await readProfile()).wrappingKey;
     if (!raw && create2) {
       raw = Array.from(crypto.getRandomValues(new Uint8Array(32)));
-      await set("wrappingKey", raw);
+      await writeProfile({ wrappingKey: raw });
     }
     if (!raw) throw Error("\u811A\u672C\u672C\u673A\u5BC6\u94A5\u7F3A\u5931\uFF0C\u8BF7\u91CD\u65B0\u8FDE\u63A5");
     return new Uint8Array(raw);
@@ -136,6 +233,19 @@ SOFTWARE.
     });
   }
   var records = {
+    async addMissing(rows) {
+      const prior = await storage.get(rows.map((x) => "r:" + x.h)), patch = {};
+      let count = 0;
+      for (const x of rows) {
+        const k = "r:" + x.h;
+        if (prior[k] || patch[k]) continue;
+        patch[k] = x;
+        patch["q:" + x.h] = x;
+        count++;
+      }
+      await storage.set(patch);
+      return count;
+    },
     async change(h, fn) {
       const k = "r:" + h, x = fn((await storage.get(k))[k]);
       if (!x) return false;
@@ -174,15 +284,15 @@ SOFTWARE.
   // policy.js
   var all = ["https://*/*", "http://*/*"];
   var labels = { allow: "\u5141\u8BB8", record: "\u4EC5\u8BB0\u5F55", deny: "\u6392\u9664" };
-  var defaults = (origin) => ({ origin, path: "/*", action: "allow", selector: "", mode: "color", color: "#174c46", autoColor: true, opacity: 55 });
+  var defaults = (origin2) => ({ origin: origin2, path: "/*", action: "allow", selector: "", mode: "color", color: "#174c46", autoColor: true, opacity: 55 });
   var key = (r) => r.origin + r.path;
   function parseOrigin(input) {
     const u = new URL(input.includes("://") ? input : "https://" + input);
     if (!/^https?:$/.test(u.protocol) || u.username || u.password || !/^(\*\.)?[^*]+$/.test(u.hostname)) throw Error("\u8BF7\u586B\u5199\u57DF\u540D\u6216 *.example.com");
     return u.origin;
   }
-  var pattern = (origin) => {
-    const u = new URL(origin);
+  var pattern = (origin2) => {
+    const u = new URL(origin2);
     return u.protocol + "//" + u.hostname + "/*";
   };
   function permissions({ fallback, rules }) {
@@ -192,9 +302,9 @@ SOFTWARE.
   function policy({ fallback = "deny", rules = [] }) {
     if (!["deny", "allow"].includes(fallback) || !Array.isArray(rules)) throw Error("\u65E0\u6548\u7684\u9ED8\u8BA4\u7B56\u7565");
     return { fallback, rules: rules.map((r) => {
-      const { origin, path, mode, selector, opacity, color, action = "allow" } = r;
-      if (parseOrigin(origin) !== origin || typeof path !== "string" || !path.startsWith("/") || path.length > 2048 || !["allow", "record", "deny"].includes(action) || !["color", "fade", "tick", "line", "fill"].includes(mode) || typeof selector !== "string" || !Number.isInteger(opacity) || opacity < 15 || opacity > 90 || !/^#[a-f0-9]{6}$/i.test(color)) throw Error("\u89C4\u5219\u683C\u5F0F\u5F02\u5E38");
-      return { origin, path, mode, selector, opacity, color, action, autoColor: r.autoColor === true };
+      const { origin: origin2, path, mode, selector, opacity, color, action = "allow" } = r;
+      if (parseOrigin(origin2) !== origin2 || typeof path !== "string" || !path.startsWith("/") || path.length > 2048 || !["allow", "record", "deny"].includes(action) || !["color", "fade", "tick", "line", "fill"].includes(mode) || typeof selector !== "string" || !Number.isInteger(opacity) || opacity < 15 || opacity > 90 || !/^#[a-f0-9]{6}$/i.test(color)) throw Error("\u89C4\u5219\u683C\u5F0F\u5F02\u5E38");
+      return { origin: origin2, path, mode, selector, opacity, color, action, autoColor: r.autoColor === true };
     }) };
   }
   function glob(mask, s) {
@@ -250,27 +360,6 @@ SOFTWARE.
   async function hash(s) {
     const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
     return Array.from(bytes.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
-  }
-
-  // history.js
-  async function mark(raw, toggle = false) {
-    const url = normalize(raw, compile(await prefs()));
-    if (!url) return;
-    const h = await hash(url);
-    return records.change(h, (old) => {
-      if (!toggle && old?.v) return;
-      return { h, t: Math.max(Date.now(), (old?.t || 0) + 1), v: !old?.v };
-    });
-  }
-  async function check(urls, resolve) {
-    const pending = /* @__PURE__ */ new Map();
-    const hashes = await Promise.all(urls.slice(0, 300).map(async (raw) => {
-      const url = normalize(raw, resolve);
-      if (!url) return null;
-      if (!pending.has(url)) pending.set(url, hash(url));
-      return pending.get(url);
-    }));
-    return records.read(hashes);
   }
 
   // shared-policy.js
@@ -1047,8 +1136,8 @@ SOFTWARE.
   }
 
   // userscript/gzip.js
-  async function gzip(bytes, decode) {
-    return decode ? gunzipSync(bytes) : gzipSync(bytes, { mtime: 0 });
+  async function gzip(bytes, decode2) {
+    return decode2 ? gunzipSync(bytes) : gzipSync(bytes, { mtime: 0 });
   }
 
   // codec.js
@@ -1408,10 +1497,10 @@ SOFTWARE.
       } catch {
         throw Error("\u4E91\u7AEF\u5386\u53F2\u89E3\u5BC6\u5931\u8D25\u3002\u8BF7\u68C0\u67E5\u540C\u6B65\u76EE\u5F55\u6216\u91CD\u65B0\u8FDE\u63A5\uFF0C\u786E\u8BA4\u662F\u5426\u5DF2\u5728\u53E6\u4E00\u7AEF\u91CD\u7F6E\u3002" + resetGuide(c));
       }
-      const known = new Set(cursor?.blocks || []);
+      const known2 = new Set(cursor?.blocks || []);
       const remote = /* @__PURE__ */ new Map();
       for (const file of daily.blocks) {
-        if (known.has(file)) continue;
+        if (known2.has(file)) continue;
         if (!cache.has(file)) cache.set(file, await block(c, key2, file));
         merge(remote, cache.get(file));
       }
@@ -1490,6 +1579,193 @@ SOFTWARE.
     }
     throw Error("\u914D\u7F6E\u5199\u5165\u51B2\u7A81\uFF0C\u672C\u673A\u66F4\u6539\u5DF2\u4FDD\u7559\uFF0C\u7A0D\u540E\u91CD\u8BD5");
   }
+  async function exportConnection(pass) {
+    const c = await connection();
+    const { bytes } = await dav(c, "GET", VAULT);
+    if (!bytes) throw Error("\u672A\u627E\u5230\u7F51\u76D8\u5BC6\u94A5\u6587\u4EF6");
+    const raw = await unlock(pass, bytes);
+    if (!equal(raw, c.raw)) throw Error("\u5F53\u524D\u7F51\u76D8\u4E0E\u5DF2\u4FDD\u5B58\u8FDE\u63A5\u4E0D\u5339\u914D");
+    const payload = await pack(await dataKey(raw), "readye-recovery", { url: c.url, user: c.user, password: c.password });
+    return new Uint8Array([...bytes, ...payload]);
+  }
+  async function openRecovery(pass, bytes) {
+    if (bytes.length < 104 || bytes.length > 65536) throw Error("\u6062\u590D\u6587\u4EF6\u683C\u5F0F\u9519\u8BEF");
+    const raw = await unlock(pass, bytes.slice(0, 76));
+    const cfg = await unpack(await dataKey(raw), "readye-recovery", bytes.slice(76));
+    if (typeof cfg.user !== "string" || typeof cfg.password !== "string" || !davBase(cfg.url).startsWith("https://")) throw Error("\u6062\u590D\u6587\u4EF6\u4E2D\u7684\u8FDE\u63A5\u65E0\u6548");
+    return cfg;
+  }
+
+  // userscript/tools.js
+  var origin = "https://n063h.github.io/readye-releases/downloads/readye.";
+  function newerVersion(next, now) {
+    const split = (v) => v.split(".").map(Number);
+    const a = split(next), b = split(now);
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+    return false;
+  }
+  function tools(root, request, version) {
+    const el = (k) => root.getElementById(k);
+    const box = document.createElement("div");
+    box.innerHTML = `<div class="bar"><button id="updateCheck" class="soft">\u68C0\u67E5\u66F4\u65B0</button><a hidden id="install" target="_blank" rel="noopener noreferrer">\u6253\u5F00\u65B0\u7248\u5B89\u88C5\u9875 \u2197</a></div><p id="updateStatus" role="status"></p>`;
+    el("historyImport").append(box);
+    const btn = el("updateCheck");
+    btn.onclick = () => {
+      btn.disabled = true;
+      const link = el("install"), note = el("updateStatus");
+      link.hidden = true;
+      note.textContent = "\u6B63\u5728\u68C0\u67E5\u2026";
+      const fail = () => {
+        btn.disabled = false;
+        note.textContent = "\u68C0\u67E5\u5931\u8D25\uFF0C\u8BF7\u5141\u8BB8 Userscripts \u8BBF\u95EE n063h.github.io \u540E\u91CD\u8BD5\u3002";
+      };
+      try {
+        GM.xmlHttpRequest({
+          method: "GET",
+          url: origin + "meta.js?check=" + Date.now(),
+          responseType: "text",
+          timeout: 15e3,
+          onerror: fail,
+          onabort: fail,
+          ontimeout: fail,
+          onload: (r) => {
+            const latest = /^\/\/\s*@version\s+(\d+\.\d+\.\d+)\s*$/m.exec(r.responseText || r.response || "")?.[1];
+            if (r.status !== 200 || !latest) return fail();
+            btn.disabled = false;
+            const available = newerVersion(latest, version);
+            note.textContent = available ? "\u53D1\u73B0 " + latest + "\u3002\u6253\u5F00\u540E\u70B9 Safari \u6269\u5C55 \u2192 Userscripts \u2192 \u66F4\u65B0\uFF0C\u4FDD\u7559\u539F\u6587\u4EF6\u540D\u3002" : "\u5F53\u524D " + version + "\uFF0C\u6CA1\u6709\u66F4\u65B0\u3002";
+            link.href = origin + "user.js?v=" + encodeURIComponent(latest);
+            link.hidden = !available;
+          }
+        }).catch(fail);
+      } catch {
+        fail();
+      }
+    };
+    const details = document.createElement("details");
+    details.innerHTML = `<summary>\u5907\u4EFD\u4E0E\u6062\u590D\u8FDE\u63A5</summary>
+    <p>\u6062\u590D\u6587\u4EF6\u542B\u52A0\u5BC6\u7684\u7F51\u76D8\u5730\u5740\u3001\u8D26\u53F7\u548C\u5E94\u7528\u5BC6\u7801\u3002\u8BF7\u4FDD\u7BA1\u597D\u6587\u4EF6\u4E0E\u539F\u540C\u6B65\u53E3\u4EE4\u3002\u5B83\u4E0D\u542B\u672A\u4E0A\u4F20\u7684\u672C\u5730\u5386\u53F2\u3002\u66F4\u6362\u5E94\u7528\u5BC6\u7801\u540E\u8BF7\u91CD\u65B0\u5BFC\u51FA\u3002</p>
+    <label>\u539F\u540C\u6B65\u53E3\u4EE4<input id="recoveryPass" type="password" autocomplete="off"></label>
+    <div class="bar"><button class="soft" id="backup">\u751F\u6210\u52A0\u5BC6\u6587\u4EF6</button><button class="soft" id="restore">\u9009\u62E9\u6062\u590D\u6587\u4EF6</button></div>
+    <input type="file" id="restoreFile" hidden><a hidden id="saveBackup" download="readye.connection">\u4FDD\u5B58\u5230\u6587\u4EF6</a><p role="status" id="recoveryStatus"></p>`;
+    el("last").after(details);
+    const result2 = el("recoveryStatus"), save = el("saveBackup");
+    const run = (fn) => async () => {
+      const pass = el("recoveryPass").value;
+      el("recoveryPass").value = "";
+      if (!pass) {
+        result2.textContent = "\u8BF7\u5148\u586B\u5199\u539F\u540C\u6B65\u53E3\u4EE4";
+        return;
+      }
+      if (save.hasAttribute("href")) {
+        URL.revokeObjectURL(save.href);
+        save.removeAttribute("href");
+        save.hidden = true;
+      }
+      result2.textContent = "\u6B63\u5728\u9A8C\u8BC1\u2026";
+      try {
+        await fn(pass);
+      } catch (e) {
+        result2.textContent = e.message;
+      }
+    };
+    el("backup").onclick = run(async (pass) => {
+      const file = await exportConnection(pass);
+      save.href = URL.createObjectURL(new Blob([file], { type: "application/octet-stream" }));
+      save.hidden = false;
+      result2.textContent = "\u5DF2\u751F\u6210\uFF0C\u70B9\u300C\u4FDD\u5B58\u5230\u6587\u4EF6\u300D\u53E6\u5B58\u4E00\u4EFD\u3002";
+    });
+    el("restore").onclick = () => {
+      el("restoreFile").value = "";
+      el("restoreFile").click();
+    };
+    el("restoreFile").onchange = run(async (pass) => {
+      const file = el("restoreFile").files[0];
+      if (!file || file.size > 65536) throw Error("\u8BF7\u9009\u62E9 readye.connection");
+      const cfg = await openRecovery(pass, new Uint8Array(await file.arrayBuffer()));
+      if (!confirm("\u6062\u590D\u5E76\u8FDE\u63A5\u5230 " + new URL(cfg.url).origin + " \uFF1F\u5C06\u4F7F\u7528\u4E91\u7AEF\u914D\u7F6E\u5E76\u5408\u5E76\u672C\u673A\u5386\u53F2\u3002")) {
+        result2.textContent = "\u5DF2\u53D6\u6D88";
+        return;
+      }
+      const minutes = (await storage.get("cfg")).cfg?.minutes ?? 5;
+      await request("config", { cfg: { ...cfg, minutes, pass } });
+      await request("sync");
+      location.reload();
+    });
+  }
+
+  // import.js
+  async function prepare(items, days, config, now = Date.now()) {
+    const resolve = compile(config), links = /* @__PURE__ */ new Map();
+    let total = 0;
+    const start2 = days ? now - days * 864e5 : 1;
+    for (const item of items) {
+      total++;
+      if (typeof item?.url !== "string" || item.url.length > 16384) continue;
+      const t = Math.floor(item.time_usec != null ? Number(item.time_usec) / 1e3 : item.lastVisitTime);
+      if (!Number.isSafeInteger(t) || t < start2 || t > now) continue;
+      const url = normalize(item.url, resolve);
+      if (url && t > (links.get(url) || 0)) links.set(url, t);
+    }
+    const list = [...links], rows = [];
+    for (let i = 0; i < list.length; i += 200) {
+      rows.push(...await Promise.all(list.slice(i, i + 200).map(async ([url, t]) => ({ h: await hash(url), t, v: true }))));
+    }
+    return { total, rows, config: JSON.stringify(config) };
+  }
+  async function importBatch(rows, config) {
+    if (JSON.stringify(await prefs()) !== config) throw Error("\u7AD9\u70B9\u89C4\u5219\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8");
+    if (!Array.isArray(rows) || rows.length > 1e3 || rows.some((x) => !x || !/^([0-9a-f]{32})$/.test(x.h) || x.v !== true || !Number.isSafeInteger(x.t) || x.t < 1 || x.t > Date.now())) throw Error("\u5386\u53F2\u8BB0\u5F55\u683C\u5F0F\u9519\u8BEF");
+    return records.addMissing(rows);
+  }
+  async function nativeVisits(api, days, config, progress) {
+    const now = Date.now(), start2 = days ? now - days * 864e5 : 0, resolve = compile(config);
+    const out = [], seen = /* @__PURE__ */ new Set();
+    let endTime = now;
+    while (endTime >= start2) {
+      const page2 = await api.search({ text: "", startTime: start2, endTime, maxResults: 1e3 });
+      const pending = page2.filter((item) => {
+        if (seen.has(item.url) || !normalize(item.url, resolve)) return false;
+        seen.add(item.url);
+        return true;
+      });
+      for (let i = 0; i < pending.length; i += 12) {
+        await Promise.all(pending.slice(i, i + 12).map(async ({ url }) => {
+          const visits = await api.getVisits({ url });
+          let lastVisitTime = 0;
+          for (const v of visits) if (v.isLocal === true && v.visitTime >= start2 && v.visitTime <= now) lastVisitTime = Math.max(lastVisitTime, v.visitTime);
+          if (lastVisitTime) out.push({ url, lastVisitTime });
+        }));
+        progress("\u6B63\u5728\u68C0\u67E5\u672C\u673A\u8BBF\u95EE\u8BB0\u5F55\uFF0C\u5DF2\u5339\u914D " + out.length + " \u4E2A\u7F51\u5740\u2026");
+      }
+      if (page2.length < 1e3) break;
+      const next = Math.min(...page2.map((x) => x.lastVisitTime));
+      if (!(next < endTime)) throw Error("\u5386\u53F2\u5206\u9875\u65E0\u6CD5\u7EE7\u7EED\uFF0C\u8BF7\u7F29\u77ED\u65F6\u95F4\u8303\u56F4\u6216\u4F7F\u7528\u6587\u4EF6\u5BFC\u5165");
+      endTime = next;
+    }
+    return out;
+  }
+
+  // history.js
+  async function mark(raw, toggle = false) {
+    const url = normalize(raw, compile(await prefs()));
+    if (!url) return;
+    const h = await hash(url);
+    return records.change(h, (old) => {
+      if (!toggle && old?.v) return;
+      return { h, t: Math.max(Date.now(), (old?.t || 0) + 1), v: !old?.v };
+    });
+  }
+  async function check(urls, resolve) {
+    const pending = /* @__PURE__ */ new Map();
+    const hashes = await Promise.all(urls.slice(0, 300).map(async (raw) => {
+      const url = normalize(raw, resolve);
+      if (!url) return null;
+      if (!pending.has(url)) pending.set(url, hash(url));
+      return pending.get(url);
+    }));
+    return records.read(hashes);
+  }
 
   // panel.js
   async function mount(root, chrome) {
@@ -1516,8 +1792,8 @@ SOFTWARE.
       if (res.error) throw Error(res.error);
       return res.value;
     }
-    async function grant(origin) {
-      if (!await chrome.permissions.request({ origins: [pattern(origin)] })) throw Error("\u672A\u53D6\u5F97\u7F51\u7AD9\u6743\u9650");
+    async function grant(origin2) {
+      if (!await chrome.permissions.request({ origins: [pattern(origin2)] })) throw Error("\u672A\u53D6\u5F97\u7F51\u7AD9\u6743\u9650");
     }
     async function commit(config, progress = () => {
     }) {
@@ -1573,17 +1849,17 @@ SOFTWARE.
       try {
         let apply = function(target) {
           return action(async () => {
-            const rule = { ...defaults(origin), ...site || {}, origin, path: target, action: next };
+            const rule = { ...defaults(origin2), ...site || {}, origin: origin2, path: target, action: next };
             await commit(upsert(config, rule));
             window.close();
           });
         };
-        const origin = parseOrigin(tab.url);
+        const origin2 = parseOrigin(tab.url);
         const config = await prefs(), match = compile(config)(tab.url);
-        $("host").textContent = origin.split("//")[1];
+        $("host").textContent = origin2.split("//")[1];
         const list = match.action === "list";
         $("note").textContent = (list ? "\u4EC5\u663E\u793A\u7B26\u5408\u89C4\u5219\u7684\u94FE\u63A5\uFF0C\u4E0D\u8BB0\u5F55\u672C\u9875" : labels[match.action]) + "\n" + (match.implicit ? names[config.fallback] : "\u5339\u914D " + key(match));
-        const site = config.rules.find((r) => r.origin === origin && r.path === "/*");
+        const site = config.rules.find((r) => r.origin === origin2 && r.path === "/*");
         const next = match.action === "deny" || list ? "allow" : "deny";
         const path = match.implicit || match.path === "/*" ? "/*" : match.path;
         $("toggle").textContent = labels[next] + (path === "/*" ? "\u672C\u7AD9" : "\u6B64\u8DEF\u5F84\u89C4\u5219");
@@ -1624,6 +1900,13 @@ SOFTWARE.
         mode = r.mode;
         preview();
         $("site").focus();
+      }, discard = function() {
+        prepared = null;
+        $("confirmImport").hidden = true;
+        $("source").value = "";
+        summary("");
+      }, busyImport = function(value) {
+        for (const k of ["native", "choose", "days", "write", "discard"]) $(k).disabled = value;
       }, clearSecrets = function() {
         for (const k of ["password", "pass", "confirm"]) $(k).value = "";
       };
@@ -1712,13 +1995,13 @@ SOFTWARE.
       $("new").onclick = () => edit(defaults(""));
       $("cancel").onclick = () => $("edit").hidden = true;
       $("edit").onsubmit = action(async () => {
-        const raw = $("site").value.trim(), origin = parseOrigin(raw);
+        const raw = $("site").value.trim(), origin2 = parseOrigin(raw);
         const u = new URL(raw.includes("://") ? raw : "https://" + raw);
         const path = u.pathname !== "/" || u.search || u.hash ? u.pathname + u.search + u.hash : $("path").value.trim();
         const selector = $("selector").value.trim(), behavior = $("behavior").value;
         if (!path.startsWith("/")) throw Error("\u8DEF\u5F84\u987B\u4EE5 / \u5F00\u5934");
         if (selector) document.querySelector(selector);
-        const rule = { origin, path, selector, mode, autoColor, color: $("color").value, opacity: +$("opacity").value, action: behavior };
+        const rule = { origin: origin2, path, selector, mode, autoColor, color: $("color").value, opacity: +$("opacity").value, action: behavior };
         if (config.rules.some((r) => key(r) === key(rule) && key(rule) !== editing)) throw Error("\u8BE5\u89C4\u5219\u5DF2\u5B58\u5728\uFF0C\u8BF7\u7F16\u8F91\u539F\u89C4\u5219");
         await commit(upsert(config, rule, editing));
         $("edit").hidden = true;
@@ -1732,6 +2015,92 @@ SOFTWARE.
         const info = await request("info").catch(() => null);
         if (info) for (const k of ["url", "user"]) $(k).value = info[k];
       }
+      let prepared = null;
+      const summary = (text) => $("summary").textContent = text;
+      async function previewHistory(read2) {
+        discard();
+        busyImport(true);
+        try {
+          const days = +$("days").value;
+          summary("\u6B63\u5728\u8BFB\u53D6\u5386\u53F2\u2026");
+          const cfg2 = await prefs();
+          const items = await read2(days, cfg2);
+          prepared = await prepare(items, days, cfg2);
+          const connected = !!(await db.get("cfg")).cfg;
+          summary("\u7B26\u5408\u89C4\u5219\u7684\u72EC\u7ACB\u7F51\u5740 " + prepared.rows.length + " \u4E2A\uFF0C\u5DF2\u6709\u72B6\u6001\u5C06\u8DF3\u8FC7\u3002" + (connected ? "\u786E\u8BA4\u540E\u5C06\u5199\u5165\u672C\u673A\u5E76\u540C\u6B65\u5230\u5F53\u524D\u7F51\u76D8\u3002" : "\u672A\u8FDE\u63A5\u7F51\u76D8\uFF0C\u5C06\u5148\u4FDD\u5B58\u5230\u672C\u673A\uFF0C\u8FDE\u63A5\u540E\u53C2\u4E0E\u540C\u6B65\u3002"));
+          $("write").textContent = connected ? "\u5BFC\u5165\u5E76\u540C\u6B65" : "\u5BFC\u5165\u5230\u672C\u673A";
+          $("confirmImport").hidden = !prepared.rows.length;
+        } catch (e) {
+          summary(e.message || String(e));
+        } finally {
+          busyImport(false);
+        }
+      }
+      $("days").onchange = $("discard").onclick = discard;
+      $("choose").onclick = () => {
+        $("source").value = "";
+        $("source").click();
+      };
+      $("source").onchange = () => {
+        const file = $("source").files[0];
+        if (!file) return;
+        previewHistory(async () => {
+          if (file.size > 64 * 1024 * 1024) throw Error("\u6587\u4EF6\u8D85\u8FC7 64 MiB\uFF0C\u8BF7\u5206\u6279\u5BFC\u51FA");
+          const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+          const rows = data.history || data["Browser History"];
+          if (!Array.isArray(rows)) throw Error("\u8BF7\u9009\u62E9 Safari \u6216 Chrome \u7684\u5386\u53F2 JSON\uFF0C\u4E0D\u8981\u9009\u62E9\u5BC6\u7801\u6587\u4EF6\u3002");
+          return rows;
+        });
+      };
+      if (chrome.permissions.contains) {
+        $("native").hidden = false;
+        $("native").onclick = async () => {
+          const req = { permissions: ["history"] };
+          try {
+            if (!await chrome.permissions.request(req)) {
+              summary("\u672A\u6388\u6743\uFF0C\u4E0D\u4F1A\u8BFB\u53D6\u5386\u53F2\u3002");
+              return;
+            }
+            await previewHistory(async (days, config2) => {
+              try {
+                return await nativeVisits(chrome.history, days, config2, summary);
+              } finally {
+                await chrome.permissions.remove(req);
+              }
+            });
+          } catch (e) {
+            summary(e.message || String(e));
+          }
+        };
+      }
+      $("write").onclick = async () => {
+        if (!prepared) return;
+        const { rows, config: config2 } = prepared;
+        busyImport(true);
+        let added = 0;
+        try {
+          for (let i = 0; i < rows.length; i += 500) {
+            summary("\u5DF2\u68C0\u67E5 " + i + " / " + rows.length + "\uFF0C\u8BF7\u4FDD\u6301\u9875\u9762\u6253\u5F00\u2026");
+            added += await request("import", { rows: rows.slice(i, i + 500), config: config2, last: i + 500 >= rows.length });
+          }
+          discard();
+          const done = "\u65B0\u589E " + added + " \u6761\uFF0C\u8DF3\u8FC7 " + (rows.length - added) + " \u6761\u3002";
+          summary(done);
+          if ((await db.get("cfg")).cfg) {
+            summary(done + " \u6B63\u5728\u52A0\u5BC6\u540C\u6B65\u2026");
+            try {
+              await request("sync");
+              summary(done + " \u5DF2\u5B8C\u6210\u540C\u6B65\u3002");
+            } catch (e) {
+              summary(done + " \u5DF2\u4FDD\u5B58\u5728\u672C\u673A\uFF0C\u5F85\u540C\u6B65\uFF1A" + e.message);
+            }
+          }
+        } catch (e) {
+          summary("\u5DF2\u5199\u5165 " + added + " \u6761\u3002" + e.message);
+        } finally {
+          busyImport(false);
+        }
+      };
       $("url").oninput = $("user").oninput = clearSecrets;
       $("minutes").onchange = action(async () => {
         await request("interval", { minutes: +$("minutes").value });
@@ -1754,7 +2123,9 @@ SOFTWARE.
         submit.disabled = true;
         submit.textContent = "\u9A8C\u8BC1\u4E2D\u2026";
         try {
+          discard();
           await request("config", { cfg: cfg2 });
+          $("storageNote").textContent = "\u8FDE\u63A5\u5DF2\u4FDD\u5B58\u5E76\u56DE\u8BFB\u9A8C\u8BC1\u3002\u5BC6\u7801\u65E0\u9700\u91CD\u590D\u586B\u5199\u3002";
           clearSecrets();
           await status();
           await list();
@@ -1769,8 +2140,10 @@ SOFTWARE.
         }
       });
       $("off").onclick = action(async () => {
+        discard();
         await request("config", { cfg: null });
         $("dav").reset();
+        $("storageNote").textContent = "\u5DF2\u65AD\u5F00\u8FDE\u63A5\u3002";
         await status();
         await showFolder();
         toast("\u5DF2\u65AD\u5F00\u8FDE\u63A5");
@@ -1783,7 +2156,7 @@ SOFTWARE.
     if (globalThis.__readye) return;
     globalThis.__readye = true;
     const attr = "data-readye-seen", style = document.createElement("style");
-    const send = async (type, fields = {}) => (await chrome.runtime.sendMessage({ type, href: location.href, ...fields })).value;
+    const send = async (type, fields2 = {}) => (await chrome.runtime.sendMessage({ type, href: location.href, ...fields2 })).value;
     let rule, version = 0, timer, last = location.href, seen = /* @__PURE__ */ new WeakMap();
     function clear() {
       for (const a of document.querySelectorAll("[" + attr + "]")) a.removeAttribute(attr);
@@ -1874,8 +2247,8 @@ SOFTWARE.
     refresh2().catch(clear);
   }
   var paintPage = startReadyeMarker;
-  var markup = '<main><header><img src="data:image/png;base64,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"><strong>\u9605\u67D3 <small>readye</small></strong><span class="spacer"></span><small>\u811A\u672C\u7248 0.6.4</small></header>\n<h1>\u5DF2\u8BFB\u6807\u8BB0</h1><p>\u5148\u8BBE\u5B9A\u9ED8\u8BA4\u884C\u4E3A\uFF0C\u518D\u4E3A\u7F51\u7AD9\u6216\u8DEF\u5F84\u6DFB\u52A0\u4F8B\u5916\u3002</p>\n<section><h2>\u9ED8\u8BA4\u7B56\u7565</h2>\n<div class="grid" id="choices"><button id="deny" aria-pressed="true">\u767D\u540D\u5355 \xB7 \u9ED8\u8BA4\u6392\u9664</button><button id="allow" aria-pressed="false">\u9ED1\u540D\u5355 \xB7 \u9ED8\u8BA4\u5141\u8BB8</button></div>\n<p id="explain"></p><div role="status" id="result"></div><p>\u4EC5\u5BF9\u5DF2\u6388\u6743\u7ED9\u811A\u672C\u7BA1\u7406\u5668\u7684 HTTPS \u9875\u9762\u751F\u6548\u3002\u65E2\u6709\u89C4\u5219\u7EE7\u7EED\u751F\u6548\u3002</p></section>\n<section><div class="bar"><h2>\u81EA\u5B9A\u4E49\u89C4\u5219</h2><button id="new">\uFF0B \u65B0\u589E\u89C4\u5219</button></div>\n<div id="grantBox" hidden><p id="grantText"></p><button id="grant" class="soft">\u6388\u6743\u7F3A\u5C11\u7684\u7F51\u7AD9</button></div><div id="sites"></div>\n<form id="edit" hidden>\n<div class="grid"><label>\u57DF\u540D\u6216\u7F51\u5740<input id="site" placeholder="*.example.com" required></label>\n<label>\u76EE\u6807\u8DEF\u5F84 \xB7 * \u5339\u914D\u4EFB\u610F\u5B57\u7B26<input id="path" placeholder="/t/*" value="/*" maxlength="2048" required></label></div>\n<label>\u884C\u4E3A<select id="behavior"><option value="allow">\u5141\u8BB8 \xB7 \u8BB0\u5F55\u8BBF\u95EE\u5E76\u663E\u793A\u6807\u8BB0</option><option value="record">\u4EC5\u8BB0\u5F55 \xB7 \u9875\u9762\u4E0D\u663E\u793A\u6807\u8BB0</option><option value="deny">\u6392\u9664 \xB7 \u4E0D\u8BB0\u5F55\u4E5F\u4E0D\u663E\u793A</option></select></label>\n<div id="styling"><label>\u4EC5\u6807\u8BB0\u5339\u914D\u7684\u94FE\u63A5 \xB7 \u53EF\u9009 CSS \u9009\u62E9\u5668<input id="selector" placeholder=".item_title a"></label>\n<div class="bar" id="modes"></div>\n<div class="bar sample"><span>\u672A\u8BFB\u94FE\u63A5</span><span id="example">\u5DF2\u8BFB\u94FE\u63A5</span><span class="spacer"></span><button type="button" class="soft" id="resetColor" hidden>\u6062\u590D\u9ED8\u8BA4\u8272</button><input type="color" title="\u6807\u8BB0\u989C\u8272" id="color"><input type="range" title="\u4E0D\u900F\u660E\u5EA6" id="opacity" min="15" max="90"></div></div>\n<div class="bar"><span class="spacer"></span><button type="button" class="soft" id="cancel">\u53D6\u6D88</button><button>\u4FDD\u5B58\u89C4\u5219</button></div>\n</form></section>\n<section><div class="bar"><h2>WebDAV \xB7 \u7AEF\u5230\u7AEF\u52A0\u5BC6</h2><span id="state"></span></div>\n<p>\u5404\u8BBE\u5907\u4F7F\u7528\u540C\u4E00\u76EE\u5F55\u3002\u81EA\u52A8\u5408\u5E76\u5DF2\u8BFB\u548C\u53D6\u6D88\u5DF2\u8BFB\u8BB0\u5F55\u3002\u9ED8\u8BA4\u6A21\u5F0F\u3001\u5168\u90E8\u89C4\u5219\u3001\u6837\u5F0F\u548C\u68C0\u67E5\u9891\u7387\u4F1A\u81EA\u52A8\u52A0\u5BC6\u540C\u6B65\uFF0C\u5305\u62EC\u5220\u9664\u64CD\u4F5C\u3002\u9996\u6B21\u8FDE\u63A5\u4EE5\u5DF2\u6709\u4E91\u7AEF\u914D\u7F6E\u4E3A\u51C6\uFF1B\u7A7A\u5E93\u4F7F\u7528\u672C\u673A\u914D\u7F6E\u3002</p>\n<p id="folder"></p><form id="dav">\n<label>\u670D\u52A1\u5668\u76EE\u5F55<input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/" required></label>\n<div class="grid"><label>\u8D26\u53F7<input id="user" autocomplete="off"></label><label>\u5E94\u7528\u5BC6\u7801<input type="password" id="password" autocomplete="new-password"></label></div>\n<div class="grid"><label>\u81EA\u5B9A\u4E49\u540C\u6B65\u53E3\u4EE4<input id="pass" type="password" autocomplete="new-password" placeholder="\u5EFA\u8BAE\u4F7F\u7528\u72EC\u7ACB\u957F\u53E3\u4EE4" required></label><label>\u786E\u8BA4\u540C\u6B65\u53E3\u4EE4<input id="confirm" type="password" autocomplete="new-password" required></label></div>\n<label>\u68C0\u67E5\u9891\u7387<select id="minutes"><option value="0">\u5386\u53F2\u4EC5\u624B\u52A8\uFF0C\u914D\u7F6E\u6BCF 5 \u5206\u949F\u68C0\u67E5</option><option value="1">\u6BCF\u5206\u949F</option><option value="5" selected>\u6BCF 5 \u5206\u949F</option><option value="15">\u6BCF 15 \u5206\u949F</option><option value="60">\u6BCF\u5C0F\u65F6</option></select></label>\n<p>\u5404\u7AEF\u4F7F\u7528\u540C\u4E00\u540C\u6B65\u53E3\u4EE4\u3002\u8BF7\u5355\u72EC\u4FDD\u7BA1\uFF0C\u9057\u5931\u540E\u65E0\u6CD5\u901A\u8FC7\u8D26\u53F7\u627E\u56DE\u3002\u51ED\u636E\u5BC6\u6587\u4E0E\u672C\u673A\u5BC6\u94A5\u540C\u5B58\u811A\u672C\u7BA1\u7406\u5668\u3002\u8BF7\u4F7F\u7528\u4E13\u7528\u5E94\u7528\u5BC6\u7801\u3002\u8FDE\u63A5\u4F1A\u9A8C\u8BC1\u6761\u4EF6\u5199\u5165\uFF0C\u5E76\u5728\u7A7A\u76EE\u5F55\u521D\u59CB\u5316\u5BC6\u94A5\u3002\u6240\u6709\u8BBE\u5907\u8BF7\u586B\u5199\u540C\u4E00\u7236\u76EE\u5F55\u3002</p>\n<div class="bar"><button type="button" id="off" class="soft">\u65AD\u5F00</button><span class="spacer"></span><button type="button" class="soft" id="sync">\u7ACB\u5373\u540C\u6B65</button><button>\u9A8C\u8BC1\u5E76\u8FDE\u63A5</button></div></form>\n<div id="policyError" role="alert"></div><div id="failure" role="alert"></div><div id="last"></div></section>\n<p>\u6309\u4F4F Option + Shift \u70B9\u51FB\u5141\u8BB8\u7684\u94FE\u63A5\uFF0C\u53EF\u5207\u6362\u5DF2\u8BFB\u4E0E\u672A\u8BFB\u3002\u5220\u9664\u89C4\u5219\u4F1A\u6062\u590D\u5176\u4ED6\u5339\u914D\u89C4\u5219\u6216\u9ED8\u8BA4\u7B56\u7565\uFF0C\u5DF2\u6709\u8BB0\u5F55\u4FDD\u7559\u3002</p>\n</main><div id="toast" hidden></div>';
-  var styles = '*{box-sizing:border-box}.app{--ink:#172e2b;--muted:#596e65;--line:#dae5df;--paper:white;--bg:#fcfdfc;--primary:#174c46;--wash:#eff7ef;accent-color:var(--primary);margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,sans-serif}\nmain{width:min(690px,94%);margin:32px auto 70px}\nheader,.bar{display:flex;align-items:center;gap:12px}header{padding-bottom:18px;border-bottom:1px solid var(--line)}header img{width:34px}strong{font-size:19px}small,p,#last{font-size:13px;color:var(--muted);font-weight:400}p{margin:6px 0 16px}.spacer,h2{flex:1}h1{font-size:27px;margin:26px 0 0}h2{font-size:17px;margin:0;overflow-wrap:anywhere}\nsection{background:var(--paper);padding:22px 24px;margin-top:18px;border-radius:18px;border:1px solid var(--line);box-shadow:0 4px 10px #172e2b04}\nbutton,input,select{font:inherit;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:inherit;padding:8px 12px;min-width:0}button{cursor:pointer;background:var(--button,#174c46);color:var(--buttonText,white);border:0;white-space:nowrap;font-weight:550;font-size:13px}button:hover{filter:brightness(.93)}button:disabled{opacity:.55;cursor:default}.soft{background:var(--wash);color:var(--primary)}\nlabel{display:block;font-size:13px;margin:12px 0 0}label input,select{display:block;width:100%;margin-top:5px;font-size:14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}\n#sites>div,#edit{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}#sites div div{flex:1;overflow-wrap:anywhere}#sites small{display:block}.sample{background:var(--bg);padding:18px;margin:14px 0;border-radius:10px}\ninput[type=color]{width:44px;height:34px;padding:3px}#modes{margin-top:18px;gap:6px}#modes button{flex:1}\n#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);width:max-content;max-width:95%;background:#172e2b;color:white;padding:10px 18px;border-radius:10px;overflow-wrap:anywhere}\n#state{font-size:12px;color:var(--primary);background:var(--wash);border-radius:20px;padding:3px 10px}\n#last:not(:empty){margin-top:12px;overflow-wrap:anywhere}.popup{width:310px;background:var(--paper);padding:16px}.popup header{padding-bottom:12px}.popup h2{margin-top:14px}.popup #toggle{width:100%;padding:10px}.popup .bar{margin-top:12px;justify-content:space-between}.popup #last{margin:0;font-size:12px}.popup #toast{font-size:12px}\n@media(prefers-color-scheme:dark){.app{--ink:#f3f5ed;--muted:#b6bdb2;--line:#41473f;--paper:#242726;--bg:#191b1a;--primary:#cde6cd;--wash:#23413a;--button:#cde6cd;--buttonText:#121e1b;color-scheme:dark}}\n\n#choices{margin:14px 0}#choices button{padding:13px;border:1px solid transparent}\n#choices [aria-pressed=false]{background:var(--bg);color:var(--ink);border-color:var(--line)}\n#choices+p{color:var(--primary);margin-bottom:0}\n#choices+p+p{margin-bottom:0}\n#sites [data-action]{font-size:12px;border-radius:8px;padding:3px 8px;background:var(--wash);color:var(--primary)}\n#sites [data-action=deny]{color:#b32939;background:#ffe9ea}\n#sites [data-action=record]{color:#7a5201;background:#fff1c9}\n#note{overflow-wrap:anywhere;white-space:pre-line}\n#siteToggle{width:100%;margin-top:8px}\n#result:not(:empty){font-size:13px;font-weight:550;margin:7px 0;color:var(--primary)}\n#failure:not(:empty){padding:14px;background:#fff0e9;color:#932f12;border-radius:10px;margin-top:14px}\n#failure,#folder{overflow-wrap:anywhere}\n@media(max-width:540px){\n  main{width:94%;margin:14px auto 40px}\n  section{padding:16px 12px}\n  .grid:not(#choices){grid-template-columns:1fr;gap:0}\n  .bar{gap:6px;flex-wrap:wrap}\n  #choices{gap:6px}\n  #choices button,#modes button{padding:10px 6px}\n  label input,select{font-size:16px}\n  #sites div div{min-width:115px}\n  #summary{font-size:13px}\n}\n\n:focus-visible{outline:2px solid #4d9987;outline-offset:3px}\n#choices [aria-pressed=true]{box-shadow:inset 0 -3px #4d9987}\n#resetColor{font-size:12px;padding:5px 9px}\n#resetColor[hidden]{display:none}\n\n#choices [aria-pressed=true]{background:var(--paper);color:var(--primary);border-color:#4d9987;box-shadow:inset 0 0 0 1px #4d9987}\n#choices [aria-pressed=true]::before{content:"\u2713 ";color:var(--primary)}\n:host{display:block;min-width:0}\n.app{display:flow-root;width:100%;min-height:100vh;min-height:100dvh;text-align:left;overflow-wrap:anywhere;-webkit-text-size-adjust:100%}\n[hidden]{display:none!important}\nmain{width:100%;max-width:1560px;margin:0 auto;padding:clamp(20px,3vw,44px) clamp(16px,4vw,64px) max(42px,env(safe-area-inset-bottom))}\nheader{gap:12px}\nmain>p{margin-bottom:0}\nsection,.grid>*,.bar>*{min-width:0}\n.grid{grid-template-columns:repeat(2,minmax(0,1fr))}\ninput:not([type=color]),select{max-width:100%}\n#sites .bar{gap:9px}\n#sites .bar>div{min-width:0}\n#sites .bar small{overflow-wrap:anywhere}\n#sites button{flex-shrink:0}\n#dav>.bar,.sample,#modes{flex-wrap:wrap}\n#result:empty{display:none}\n@media(min-width:1000px){\n main{display:grid;grid-template-columns:minmax(0,1.07fr) minmax(0,1fr);column-gap:clamp(18px,2vw,30px);grid-template-rows:auto auto auto auto auto 1fr;align-items:start}\n header,main>h1,main>p:first-of-type{grid-column:1/-1}\n main>section:nth-of-type(1){grid-area:4/1}\n main>section:nth-of-type(2){grid-area:5/1}\n main>section:nth-of-type(3){grid-area:4/2/7/3}\n main>p:last-of-type{grid-area:6/1;margin-top:14px}\n section{padding:clamp(16px,1.8vw,28px)}\n .app{font-size:15px}\n p,label,small,#last{font-size:14px}\n}\n@media(max-width:999px){\n main{padding-left:max(16px,4vw,env(safe-area-inset-left));padding-right:max(16px,4vw,env(safe-area-inset-right))}\n}\n@media(max-width:640px){\n .grid:not(#choices){grid-template-columns:minmax(0,1fr);gap:0}\n .bar{flex-wrap:wrap}\n #sites .bar>div{flex:1 0 100%}\n #sites [data-action]{margin-right:auto}\n label input,select{font-size:16px}\n}\n@media(max-width:370px){\n #choices{grid-template-columns:1fr}\n header{gap:7px}\n #dav>.bar .spacer{display:none}\n}\n';
+  var markup = '<main><header><img src="data:image/png;base64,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"><strong>\u9605\u67D3 <small>readye</small></strong><span class="spacer"></span><small>\u811A\u672C\u7248 0.7.0</small></header>\n<h1>\u5DF2\u8BFB\u6807\u8BB0</h1><p>\u5148\u8BBE\u5B9A\u9ED8\u8BA4\u884C\u4E3A\uFF0C\u518D\u4E3A\u7F51\u7AD9\u6216\u8DEF\u5F84\u6DFB\u52A0\u4F8B\u5916\u3002</p>\n<section><h2>\u9ED8\u8BA4\u7B56\u7565</h2>\n<div class="grid" id="choices"><button id="deny" aria-pressed="true">\u767D\u540D\u5355 \xB7 \u9ED8\u8BA4\u6392\u9664</button><button id="allow" aria-pressed="false">\u9ED1\u540D\u5355 \xB7 \u9ED8\u8BA4\u5141\u8BB8</button></div>\n<p id="explain"></p><div role="status" id="result"></div><p>\u4EC5\u5BF9\u5DF2\u6388\u6743\u7ED9\u811A\u672C\u7BA1\u7406\u5668\u7684 HTTPS \u9875\u9762\u751F\u6548\u3002\u65E2\u6709\u89C4\u5219\u7EE7\u7EED\u751F\u6548\u3002</p></section>\n<section><div class="bar"><h2>\u81EA\u5B9A\u4E49\u89C4\u5219</h2><button id="new">\uFF0B \u65B0\u589E\u89C4\u5219</button></div>\n<div id="grantBox" hidden><p id="grantText"></p><button id="grant" class="soft">\u6388\u6743\u7F3A\u5C11\u7684\u7F51\u7AD9</button></div><div id="sites"></div>\n<form id="edit" hidden>\n<div class="grid"><label>\u57DF\u540D\u6216\u7F51\u5740<input id="site" placeholder="*.example.com" required></label>\n<label>\u76EE\u6807\u8DEF\u5F84 \xB7 * \u5339\u914D\u4EFB\u610F\u5B57\u7B26<input id="path" placeholder="/t/*" value="/*" maxlength="2048" required></label></div>\n<label>\u884C\u4E3A<select id="behavior"><option value="allow">\u5141\u8BB8 \xB7 \u8BB0\u5F55\u8BBF\u95EE\u5E76\u663E\u793A\u6807\u8BB0</option><option value="record">\u4EC5\u8BB0\u5F55 \xB7 \u9875\u9762\u4E0D\u663E\u793A\u6807\u8BB0</option><option value="deny">\u6392\u9664 \xB7 \u4E0D\u8BB0\u5F55\u4E5F\u4E0D\u663E\u793A</option></select></label>\n<div id="styling"><label>\u4EC5\u6807\u8BB0\u5339\u914D\u7684\u94FE\u63A5 \xB7 \u53EF\u9009 CSS \u9009\u62E9\u5668<input id="selector" placeholder=".item_title a"></label>\n<div class="bar" id="modes"></div>\n<div class="bar sample"><span>\u672A\u8BFB\u94FE\u63A5</span><span id="example">\u5DF2\u8BFB\u94FE\u63A5</span><span class="spacer"></span><button type="button" class="soft" id="resetColor" hidden>\u6062\u590D\u9ED8\u8BA4\u8272</button><input type="color" title="\u6807\u8BB0\u989C\u8272" id="color"><input type="range" title="\u4E0D\u900F\u660E\u5EA6" id="opacity" min="15" max="90"></div></div>\n<div class="bar"><span class="spacer"></span><button type="button" class="soft" id="cancel">\u53D6\u6D88</button><button>\u4FDD\u5B58\u89C4\u5219</button></div>\n</form></section>\n<section><div class="bar"><h2>WebDAV \xB7 \u7AEF\u5230\u7AEF\u52A0\u5BC6</h2><span id="state"></span></div>\n<p>\u5404\u8BBE\u5907\u4F7F\u7528\u540C\u4E00\u76EE\u5F55\u3002\u81EA\u52A8\u5408\u5E76\u5DF2\u8BFB\u548C\u53D6\u6D88\u5DF2\u8BFB\u8BB0\u5F55\u3002\u9ED8\u8BA4\u6A21\u5F0F\u3001\u5168\u90E8\u89C4\u5219\u3001\u6837\u5F0F\u548C\u68C0\u67E5\u9891\u7387\u4F1A\u81EA\u52A8\u52A0\u5BC6\u540C\u6B65\uFF0C\u5305\u62EC\u5220\u9664\u64CD\u4F5C\u3002\u9996\u6B21\u8FDE\u63A5\u4EE5\u5DF2\u6709\u4E91\u7AEF\u914D\u7F6E\u4E3A\u51C6\uFF1B\u7A7A\u5E93\u4F7F\u7528\u672C\u673A\u914D\u7F6E\u3002</p>\n<p id="storageNote" hidden></p><p id="folder"></p><form id="dav">\n<label>\u670D\u52A1\u5668\u76EE\u5F55<input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/" required></label>\n<div class="grid"><label>\u8D26\u53F7<input id="user" autocomplete="off"></label><label>\u5E94\u7528\u5BC6\u7801<input type="password" id="password" autocomplete="new-password"></label></div>\n<div class="grid"><label>\u81EA\u5B9A\u4E49\u540C\u6B65\u53E3\u4EE4<input id="pass" type="password" autocomplete="new-password" placeholder="\u5EFA\u8BAE\u4F7F\u7528\u72EC\u7ACB\u957F\u53E3\u4EE4" required></label><label>\u786E\u8BA4\u540C\u6B65\u53E3\u4EE4<input id="confirm" type="password" autocomplete="new-password" required></label></div>\n<label>\u68C0\u67E5\u9891\u7387<select id="minutes"><option value="0">\u5386\u53F2\u4EC5\u624B\u52A8\uFF0C\u914D\u7F6E\u6BCF 5 \u5206\u949F\u68C0\u67E5</option><option value="1">\u6BCF\u5206\u949F</option><option value="5" selected>\u6BCF 5 \u5206\u949F</option><option value="15">\u6BCF 15 \u5206\u949F</option><option value="60">\u6BCF\u5C0F\u65F6</option></select></label>\n<p>\u5404\u7AEF\u4F7F\u7528\u540C\u4E00\u540C\u6B65\u53E3\u4EE4\u3002\u8BF7\u5355\u72EC\u4FDD\u7BA1\uFF0C\u9057\u5931\u540E\u65E0\u6CD5\u901A\u8FC7\u8D26\u53F7\u627E\u56DE\u3002\u51ED\u636E\u5BC6\u6587\u4E0E\u672C\u673A\u5BC6\u94A5\u540C\u5B58\u811A\u672C\u7BA1\u7406\u5668\u3002\u8BF7\u4F7F\u7528\u4E13\u7528\u5E94\u7528\u5BC6\u7801\u3002\u8FDE\u63A5\u4F1A\u9A8C\u8BC1\u6761\u4EF6\u5199\u5165\uFF0C\u5E76\u5728\u7A7A\u76EE\u5F55\u521D\u59CB\u5316\u5BC6\u94A5\u3002\u6240\u6709\u8BBE\u5907\u8BF7\u586B\u5199\u540C\u4E00\u7236\u76EE\u5F55\u3002</p>\n<div class="bar"><button type="button" id="off" class="soft">\u65AD\u5F00</button><span class="spacer"></span><button type="button" class="soft" id="sync">\u7ACB\u5373\u540C\u6B65</button><button>\u9A8C\u8BC1\u5E76\u8FDE\u63A5</button></div></form>\n<div id="policyError" role="alert"></div><div id="failure" role="alert"></div><div id="last"></div></section>\n<section id="historyImport">\n<h2>\u5BFC\u5165\u6D4F\u89C8\u5386\u53F2</h2>\n<p>\u4EC5\u5BFC\u5165\u5141\u8BB8\u6216\u4EC5\u8BB0\u5F55\u7684 HTTP(S) \u94FE\u63A5\uFF0C\u4FDD\u7559\u5DF2\u6709\u7684\u5DF2\u8BFB\u548C\u672A\u8BFB\u72B6\u6001\u3002\u9884\u89C8\u5728\u672C\u673A\u5B8C\u6210\uFF0C\u4E0D\u4FDD\u5B58\u6807\u9898\u6216\u539F\u59CB\u7F51\u5740\u3002\u786E\u8BA4\u540E\u5148\u5199\u5165\u672C\u5730\uFF0C\u518D\u5C06\u7F51\u5740\u6458\u8981\u3001\u8BBF\u95EE\u65F6\u95F4\u4E0E\u72B6\u6001\u52A0\u5BC6\u540C\u6B65\u5230\u5DF2\u8FDE\u63A5\u7684 WebDAV\u3002</p>\n<label>\u65F6\u95F4\u8303\u56F4<select id="days"><option value="7">\u6700\u8FD1 7 \u5929</option><option value="30" selected>\u6700\u8FD1 30 \u5929</option><option value="90">\u6700\u8FD1 90 \u5929</option><option value="0">\u5168\u90E8\u53EF\u7528\u5386\u53F2</option></select></label>\n<div class="bar"><button id="native" hidden>\u9884\u89C8\u672C\u673A\u5386\u53F2</button><button id="choose" class="soft">\u9009\u62E9\u5386\u53F2 JSON</button></div>\n<input type="file" id="source" accept=".json,application/json" hidden>\n<p>Safari \u8BF7\u4EC5\u5BFC\u51FA\u5386\u53F2\u8BB0\u5F55\uFF0C\u89E3\u538B\u540E\u9009\u62E9\u5305\u542B history \u6570\u7EC4\u7684 JSON \u6587\u4EF6\u3002\u6587\u4EF6\u5BFC\u5165\u4F1A\u5305\u542B\u5BFC\u51FA\u6587\u4EF6\u4E2D\u7684\u8DE8\u8BBE\u5907\u6761\u76EE\u3002</p>\n<p id="summary" role="status"></p>\n<div class="bar" id="confirmImport" hidden><button id="write">\u786E\u8BA4\u5BFC\u5165</button><button id="discard" class="soft">\u53D6\u6D88</button></div>\n</section>\n<p>\u6309\u4F4F Option + Shift \u70B9\u51FB\u5141\u8BB8\u7684\u94FE\u63A5\uFF0C\u53EF\u5207\u6362\u5DF2\u8BFB\u4E0E\u672A\u8BFB\u3002\u5220\u9664\u89C4\u5219\u4F1A\u6062\u590D\u5176\u4ED6\u5339\u914D\u89C4\u5219\u6216\u9ED8\u8BA4\u7B56\u7565\uFF0C\u5DF2\u6709\u8BB0\u5F55\u4FDD\u7559\u3002</p>\n</main><div id="toast" hidden></div>';
+  var styles = '*{box-sizing:border-box}.app{--ink:#172e2b;--muted:#596e65;--line:#dae5df;--paper:white;--bg:#fcfdfc;--primary:#174c46;--wash:#eff7ef;accent-color:var(--primary);margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,sans-serif}\nmain{width:min(690px,94%);margin:32px auto 70px}\nheader,.bar{display:flex;align-items:center;gap:12px}header{padding-bottom:18px;border-bottom:1px solid var(--line)}header img{width:34px}strong{font-size:19px}small,p,#last{font-size:13px;color:var(--muted);font-weight:400}p{margin:6px 0 16px}.spacer,h2{flex:1}h1{font-size:27px;margin:26px 0 0}h2{font-size:17px;margin:0;overflow-wrap:anywhere}\nsection{background:var(--paper);padding:22px 24px;margin-top:18px;border-radius:18px;border:1px solid var(--line);box-shadow:0 4px 10px #172e2b04}\nbutton,input,select{font:inherit;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:inherit;padding:8px 12px;min-width:0}button{cursor:pointer;background:var(--button,#174c46);color:var(--buttonText,white);border:0;white-space:nowrap;font-weight:550;font-size:13px}button:hover{filter:brightness(.93)}button:disabled{opacity:.55;cursor:default}.soft{background:var(--wash);color:var(--primary)}\nlabel{display:block;font-size:13px;margin:12px 0 0}label input,select{display:block;width:100%;margin-top:5px;font-size:14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}\n#sites>div,#edit{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}#sites div div{flex:1;overflow-wrap:anywhere}#sites small{display:block}.sample{background:var(--bg);padding:18px;margin:14px 0;border-radius:10px}\ninput[type=color]{width:44px;height:34px;padding:3px}#modes{margin-top:18px;gap:6px}#modes button{flex:1}\n#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);width:max-content;max-width:95%;background:#172e2b;color:white;padding:10px 18px;border-radius:10px;overflow-wrap:anywhere}\n#state{font-size:12px;color:var(--primary);background:var(--wash);border-radius:20px;padding:3px 10px}\n#last:not(:empty){margin-top:12px;overflow-wrap:anywhere}.popup{width:310px;background:var(--paper);padding:16px}.popup header{padding-bottom:12px}.popup h2{margin-top:14px}.popup #toggle{width:100%;padding:10px}.popup .bar{margin-top:12px;justify-content:space-between}.popup #last{margin:0;font-size:12px}.popup #toast{font-size:12px}\n@media(prefers-color-scheme:dark){.app{--ink:#f3f5ed;--muted:#b6bdb2;--line:#41473f;--paper:#242726;--bg:#191b1a;--primary:#cde6cd;--wash:#23413a;--button:#cde6cd;--buttonText:#121e1b;color-scheme:dark}}\n\n#choices{margin:14px 0}#choices button{padding:13px;border:1px solid transparent}\n#choices [aria-pressed=false]{background:var(--bg);color:var(--ink);border-color:var(--line)}\n#choices+p{color:var(--primary);margin-bottom:0}\n#choices+p+p{margin-bottom:0}\n#sites [data-action]{font-size:12px;border-radius:8px;padding:3px 8px;background:var(--wash);color:var(--primary)}\n#sites [data-action=deny]{color:#b32939;background:#ffe9ea}\n#sites [data-action=record]{color:#7a5201;background:#fff1c9}\n#note{overflow-wrap:anywhere;white-space:pre-line}\n#siteToggle{width:100%;margin-top:8px}\n#result:not(:empty){font-size:13px;font-weight:550;margin:7px 0;color:var(--primary)}\n#failure:not(:empty){padding:14px;background:#fff0e9;color:#932f12;border-radius:10px;margin-top:14px}\n#failure,#folder{overflow-wrap:anywhere}\n@media(max-width:540px){\n  main{width:94%;margin:14px auto 40px}\n  section{padding:16px 12px}\n  .grid:not(#choices){grid-template-columns:1fr;gap:0}\n  .bar{gap:6px;flex-wrap:wrap}\n  #choices{gap:6px}\n  #choices button,#modes button{padding:10px 6px}\n  label input,select{font-size:16px}\n  #sites div div{min-width:115px}\n  #summary{font-size:13px}\n}\n\n:focus-visible{outline:2px solid #4d9987;outline-offset:3px}\n#choices [aria-pressed=true]{box-shadow:inset 0 -3px #4d9987}\n#resetColor{font-size:12px;padding:5px 9px}\n#resetColor[hidden]{display:none}\n\n#choices [aria-pressed=true]{background:var(--paper);color:var(--primary);border-color:#4d9987;box-shadow:inset 0 0 0 1px #4d9987}\n#choices [aria-pressed=true]::before{content:"\u2713 ";color:var(--primary)}\n\n#historyImport .bar{flex-wrap:wrap;margin:15px 0}#historyImport [hidden]{display:none}\n:host{display:block;min-width:0}\n.app{display:flow-root;width:100%;min-height:100vh;min-height:100dvh;text-align:left;overflow-wrap:anywhere;-webkit-text-size-adjust:100%}\n[hidden]{display:none!important}\nmain{width:100%;max-width:1560px;margin:0 auto;padding:clamp(20px,3vw,44px) clamp(16px,4vw,64px) max(42px,env(safe-area-inset-bottom))}\nheader{gap:12px}\nmain>p{margin-bottom:0}\nsection,.grid>*,.bar>*{min-width:0}\n.grid{grid-template-columns:repeat(2,minmax(0,1fr))}\ninput:not([type=color]),select{max-width:100%}\n#sites .bar{gap:9px}\n#sites .bar>div{min-width:0}\n#sites .bar small{overflow-wrap:anywhere}\n#sites button{flex-shrink:0}\n#dav>.bar,.sample,#modes{flex-wrap:wrap}\n#result:empty{display:none}\n@media(min-width:1000px){\n main{display:grid;grid-template-columns:minmax(0,1.07fr) minmax(0,1fr);column-gap:clamp(18px,2vw,30px);grid-template-rows:auto auto auto auto auto 1fr auto;align-items:start}\n header,main>h1,main>p:first-of-type{grid-column:1/-1}\n main>section:nth-of-type(1){grid-area:4/1}\n main>section:nth-of-type(2){grid-area:5/1}\n main>section:nth-of-type(3){grid-area:4/2/7/3}\n main>section:nth-of-type(4){grid-area:6/1}\n main>p:last-of-type{grid-area:7/1;margin-top:14px}\n section{padding:clamp(16px,1.8vw,28px)}\n .app{font-size:15px}\n p,label,small,#last{font-size:14px}\n}\n@media(max-width:999px){\n main{padding-left:max(16px,4vw,env(safe-area-inset-left));padding-right:max(16px,4vw,env(safe-area-inset-right))}\n}\n@media(max-width:640px){\n .grid:not(#choices){grid-template-columns:minmax(0,1fr);gap:0}\n .bar{flex-wrap:wrap}\n #sites .bar>div{flex:1 0 100%}\n #sites [data-action]{margin-right:auto}\n label input,select{font-size:16px}\n}\n@media(max-width:370px){\n #choices{grid-template-columns:1fr}\n header{gap:7px}\n #dav>.bar .spacer{display:none}\n}\n.app details{margin:18px 0 0;border-top:1px solid var(--line);padding-top:14px}\n.app summary,.app a{cursor:pointer;color:var(--primary);font-weight:600}\n#updateStatus,#storageNote{color:var(--primary)}\n';
 
   // userscript/main.js
   var settingsURL = "https://example.com/#readye";
@@ -1931,6 +2304,8 @@ SOFTWARE.
   async function settings2(m) {
     if (!onSettings || location.href !== settingsURL) throw Error("\u8BF7\u91CD\u65B0\u6253\u5F00\u8BBE\u7F6E\u9875");
     switch (m.type) {
+      case "import":
+        return importBatch(m.rows, m.config);
       case "rules":
         await storage.set({ ...policy(m.config), policyEdit: newID() });
         queueSettings();
@@ -1939,11 +2314,15 @@ SOFTWARE.
         const { url, user } = await connection();
         return { url, user };
       }
-      case "config":
+      case "config": {
         await configure(m.cfg);
         await storage.remove("checked");
-        if (m.cfg) await doSync(true, true);
+        if (m.cfg) {
+          await connection();
+          await doSync(true, true);
+        }
         return;
+      }
       case "interval": {
         const { cfg, secret } = await storage.get(["cfg", "secret"]);
         if (cfg && secret) {
@@ -1983,8 +2362,6 @@ SOFTWARE.
   async function start() {
     if (self !== top) return;
     if (onSettings) {
-      const { cfg, secret } = await storage.get(["cfg", "secret"]);
-      if (cfg && !secret) await storage.remove(["cfg", "checked", "status", "policyError"]);
       const host = document.createElement("div");
       const root = host.attachShadow({ mode: "closed" });
       root.innerHTML = "<style>" + styles + '</style><div class="app">' + markup + "</div>";
@@ -1999,7 +2376,28 @@ SOFTWARE.
       }
       document.body.replaceChildren(host);
       for (const event of ["keydown", "keyup", "input", "paste", "change"]) root.addEventListener(event, (e) => e.stopPropagation());
-      await mount(root, bridge);
+      const note = root.getElementById("storageNote");
+      note.hidden = false;
+      note.textContent = "\u6B63\u5728\u68C0\u67E5 Userscripts \u672C\u673A\u5B58\u50A8\u2026";
+      try {
+        const exists = await verifyProfile();
+        await mount(root, bridge);
+        tools(root, async (type, data = {}) => {
+          const res = await bridge.runtime.sendMessage({ type, ...data });
+          if (res.error) throw Error(res.error);
+        }, "0.7.0");
+        const { secret, cfg } = await storage.get(["cfg", "secret"]);
+        if (secret && cfg) await connection();
+        note.textContent = secret ? "\u5DF2\u4ECE\u672C\u673A\u8BFB\u53D6\u52A0\u5BC6\u8FDE\u63A5\u3002\u5BC6\u7801\u4E0D\u56DE\u586B\uFF0C\u76F4\u63A5\u70B9\u300C\u7ACB\u5373\u540C\u6B65\u300D\u5373\u53EF\u3002" : exists ? "\u672C\u673A\u89C4\u5219\u5DF2\u4FDD\u5B58\u3002\u5C1A\u672A\u8FDE\u63A5 WebDAV\u3002" : "\u6B64\u811A\u672C\u6CA1\u6709\u5DF2\u4FDD\u5B58\u7684\u8FDE\u63A5\u3002\u82E5\u4E4B\u524D\u914D\u7F6E\u8FC7\uFF0C\u8BF7\u68C0\u67E5 Safari \u7528\u6237\u573A\u666F\u3001\u811A\u672C\u6587\u4EF6\u540D\u548C\u91CD\u590D\u5B89\u88C5\uFF0C\u6216\u5BFC\u5165\u6062\u590D\u6587\u4EF6\u3002";
+      } catch (e) {
+        note.textContent = "\u65E0\u6CD5\u8BFB\u53D6\u672C\u673A\u8BBE\u7F6E\uFF0C\u672A\u6E05\u7A7A\u6570\u636E\u3002" + e.message;
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = "\u91CD\u65B0\u8BFB\u53D6";
+        b.onclick = () => location.reload();
+        note.append(b);
+        return;
+      }
     } else {
       paintPage(bridge);
       if (document.prerendering) document.addEventListener("prerenderingchange", () => bridge.runtime.sendMessage({ type: "visit", href: location.href }), { once: true });

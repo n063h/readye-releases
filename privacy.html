@@ -1,14 +1,17 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>隐私政策 · 阅染 readye</title><link rel="icon" href="assets/icon.png?v=052"><link rel="stylesheet" href="assets/site.css?v=052"></head>
 <body><header><a class="brand" href="./"><img src="assets/icon.png?v=052" alt="">readye</a><nav><a href="index.html">首页</a><a href="demo/">试用页面</a><a href="support.html">使用帮助</a><a href="privacy.html" aria-current="page">隐私政策</a></nav></header><main class="doc"><span class="eyebrow">READYE　 /　 PRIVACY</span>
-<h1>隐私政策</h1><p>适用产品：阅染 readye 的 Chromium 扩展及 Userscript。维护者 walker。适用版本 0.6.4。</p>
+<h1>隐私政策</h1><p>适用产品：阅染 readye 的 Chromium 扩展及 Userscript。维护者 walker。适用版本 0.7.0。</p>
 <div class="box"><p>readye 的用途是在你选择的网站上识别并标记已访问链接。默认在本机处理。启用同步后，客户端直接连接你指定的 WebDAV 服务。walker 没有用于接收浏览记录的服务器。</p></div>
 <h2>访问网页时会处理哪些信息？</h2>
-<p>获得权限后，readye 检查当前网址和页面上的链接地址，按规则决定是否记录或显示标记。它会在本机规范化网址，保存 SHA-256 摘要的前 128 位、操作时间和已读或未读状态。它不调用浏览器的历史记录接口，不保存文章正文、网页标题或表单内容作为访问记录。知道候选网址的人可能通过比对识别摘要，因此摘要不能视为匿名数据。</p>
+<p>获得权限后，readye 检查当前网址和页面上的链接地址，按规则决定是否记录或显示标记。它会在本机规范化网址，保存 SHA-256 摘要的前 128 位、操作时间和已读或未读状态。默认不调用历史接口，不保存文章正文、网页标题或表单内容作为访问记录。知道候选网址的人可能通过比对识别摘要，因此摘要不能视为匿名数据。</p>
 <p>本机还保存默认策略、域名、路径、可选 CSS 选择器、样式、待同步状态和同步进度。自定义规则可能包含实际域名或路径。允许全部网站后，匹配范围会扩大。你可以随时改回白名单或撤销浏览器授权。改变规则不删除以前的记录。标记会修改网页元素，网页脚本可能观察到显示变化。</p>
+<h2>主动导入历史</h2>
+<p>Chrome 扩展仅在你点击预览本机历史时请求可选的 history 权限。预览时浏览器会提供历史条目，扩展使用网址、访问时间和本机来源标记进行本地匹配，读取后请求释放权限。也可手动选择历史 JSON，文件可能包含跨设备数据。确认导入后，符合规则的新记录先存入本地，再按连接状态加密同步。原始文件、标题和完整历史网址不作为导入数据上传。导入不更改源浏览器历史。</p>
 <h2>可选的 WebDAV 同步</h2>
 <p>填写并验证连接时，客户端将服务器地址、账号和应用密码用于直接访问你指定的网盘，并创建测试文件及初始化所需文件。远程服务要求 HTTPS；仅本机回环地址允许 HTTP 测试。网盘提供方可处理认证信息，并看到连接 IP、请求时间、目录名、文件名和大小。请使用独立应用密码，了解所选服务商的政策。</p>
 <p>同步口令在本机派生密钥，用于保护随机数据密钥，不作为网盘密码发送。访问状态及时间在上传前用 AES-256-GCM 加密。启用 WebDAV 后，默认策略、站点、路径、选择器、样式和检查频率随配置自动加密上传。重连或更换目录后，首次同步会合并本地已有记录，包括当前已不再显示的记录。</p>
 <p>Chromium 版使用 IndexedDB 保存访问记录和不可导出的本机密钥，并在扩展存储中保留加密的连接配置。脚本版使用脚本管理器的存储，凭据密文和本机包装密钥保存在同一存储区。两者都不能防御已控制浏览器或设备的程序。本地历史没有整体加密。</p>
+<p>脚本在 Userscripts 存储中保留配置快照和一份备用副本。主动导出的恢复文件包含加密的服务器地址、账号和应用密码，需原同步口令解锁。请独立保管；断开连接不会删除另存的文件。脚本在用户点击检查更新时向 GitHub Pages 请求版本文件，不附带访问记录、网盘账号或密码。</p>
 <h2>用途、共享与保存期限</h2>
 <p>walker 不出售用户数据，不用浏览活动做广告、画像、信用评估或贷款决策，也不接入行为分析或广告 SDK。数据只用于执行你要求的链接标记、同步与技术支持。除你选择的网盘外，扩展不会主动向其他服务上传浏览记录。使用支持邮箱时，walker 可见你的邮箱及主动提供的内容，仅用于处理问题，问题解决后不再需要的邮件会删除。请勿发送密码、令牌或完整历史。</p>
 <p>本站由 GitHub Pages 提供，访问网页和下载脚本时 GitHub 可能处理 IP 等请求信息，详见 <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub 隐私声明</a>。脚本设置页使用 example.com 作为载入页面，打开时该网站能看到普通网页请求。扩展和脚本不将同步表单提交给本站或 example.com。</p>
